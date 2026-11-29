@@ -111,6 +111,48 @@ blockmap-gen pack-zip --dir MyApp.app --output MyApp.app.zip
 
 Upload the release artifact, `<artifact>.blockmap`, and manifest (`latest.json` or `latest*.yml`) together to your static server, GitHub Releases, or object store (S3 / R2 / OSS / GCS).
 
+## Maximizing Differential Update Efficiency
+
+`updater-plus` uses a FastCDC blockmap model: artifacts are split into content-defined chunks, compared by chunk-level SHA-256 checksums, and reconstructed by fetching only changed byte ranges over HTTP Range requests. This design enables stateless static hosting and direct updates from any previous version, and it means reuse rates depend on keeping unchanged content byte-identical across releases.
+
+### Choose Per-Entry or Block-Compressed Packaging
+
+Archive format determines how far a small edit cascades through the output bytes:
+
+| Format | Typical Reuse | Behavior |
+| --- | --- | --- |
+| **AppImage (SquashFS)** / **APK** | High | Compresses per block or per entry, confining edits to affected blocks or entries |
+| **Deterministic ZIP (`blockmap-gen pack-zip`)** | High | Sorts paths lexicographically, zeros timestamps, and deflates each entry independently |
+| **NSIS (default `/SOLID lzma`)** / **`.tar.gz`** / **`.tar.xz`** / **Solid 7z** | Very low (~0%) | Compresses all files as one continuous stream, cascading any early edit through all trailing bytes |
+
+- **Directory bundles** (macOS `.app`, web assets, portable directories): pack with `blockmap-gen pack-zip` so traversal order and file timestamps stay deterministic across builds.
+- **Windows installers**: when using NSIS, disable `/SOLID` to switch to per-file compression; alternatively, ship NSIS for initial installs and deliver in-app updates as deterministic ZIPs paired with a custom `UpdateInstaller`.
+
+### Separate Frequently Recompiled Binaries from Stable Assets
+
+- **Externalize large static assets**: keep frontend bundles, fonts, media, AI models, and rule/data files (such as `geoip.dat`) outside the main executable to avoid bundling large unchanged assets with `rust-embed` or `include_bytes!`.
+- **Distribute stable native libraries separately**: keep large, rarely changing C/C++ dependencies (graphics/WebView runtimes, SQLite, FFmpeg, ONNX Runtime, etc.) as standalone `.dll`, `.so`, or `.dylib` files.
+- **Account for monolithic native binaries**: statically linked native executables (Rust, Go, C++) shift function addresses and relative jump offsets on every recompile, invalidating most chunk hashes inside the binary itself. Separating stable assets and dynamic libraries preserves high reuse across everything outside the recompiled executable.
+
+### Prepare Local Baselines and Transfer Settings
+
+- **Seed the first-hop baseline**: differential downloads require a local base package. Linux AppImage automatically falls back to `$APPIMAGE`, and Android falls back to the installed base APK. On other platforms, call `PackageCache::seed_from_file` after initial installation so the very first update can reuse local blocks.
+- **Tune Range coalescing for your host**: static servers such as Nginx support multi-range requests directly, while object stores and CDNs (S3, R2, OSS, GitHub Releases) typically serve concurrent single-range requests. Tune `maxRangeGap` (to coalesce nearby small gaps into fewer requests) and `maxConcurrentRanges` (to match network throughput).
+
+### Measure Reuse in CI Before Publishing
+
+Compare consecutive `.blockmap` files in CI to catch regressions caused by compression settings, archive ordering, or newly embedded assets:
+
+```sh
+blockmap-gen diff \
+  --old-blockmap MyApp-0.1.0.zip.blockmap \
+  --new-blockmap MyApp-0.2.0.zip.blockmap
+```
+
+Watch `savedPercent` and `rangeCount`. When the required delta exceeds `fullDownloadThreshold` (default `0.85`), clients automatically fall back to a full download to avoid unnecessary round trips.
+
+In short, blockmap updates deliver stateless hosting with zero version matrices; pairing non-solid deterministic packaging with clear separation between recompiled binaries and stable assets keeps incremental downloads consistently small.
+
 ## Contributing
 
 PRs accepted.

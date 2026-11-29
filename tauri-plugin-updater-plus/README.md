@@ -112,7 +112,9 @@ the system package installer via a dedicated `FileProvider` (requesting
 ## Generating Release Artifacts (`blockmap-gen`)
 
 See the root [README](../README.md#generating-release-artifacts-blockmap-gen)
-for generating `.blockmap` files and manifests with `blockmap-gen`.
+for generating `.blockmap` files and manifests with `blockmap-gen`, and
+[Maximizing Differential Update Efficiency](../README.md#maximizing-differential-update-efficiency)
+for packaging and configuration tips.
 
 ## License
 
