@@ -2,9 +2,12 @@ use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
-use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use crown::core::CoreWrite;
+use crown::hash::Hash;
+use crown::hash::sha256::sum256;
+use crown::hash::sha512::new512;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -84,7 +87,7 @@ impl BlockMap {
         let chunker = FastCdc::new(config)?;
         let mut checksums = Vec::new();
         let mut sizes = Vec::new();
-        let mut file_hasher = digest::Context::new(&digest::SHA512);
+        let mut file_hasher = new512();
         let mut total_size = 0u64;
         let buffer_cap = config.max_size.saturating_mul(2);
         let mut buffer = Vec::with_capacity(buffer_cap);
@@ -97,7 +100,9 @@ impl BlockMap {
                 if read_len == 0 {
                     eof = true;
                 } else {
-                    file_hasher.update(&read_scratch[..read_len]);
+                    file_hasher
+                        .write_all(&read_scratch[..read_len])
+                        .expect("sha512 write is infallible");
                     buffer.extend_from_slice(&read_scratch[..read_len]);
                     total_size = total_size.checked_add(read_len as u64).ok_or_else(|| {
                         Error::InvalidBlockMap("artifact size exceeds u64 range".into())
@@ -112,8 +117,8 @@ impl BlockMap {
             } else {
                 chunker.next_chunk_len(&buffer)
             };
-            let chunk_digest = digest::digest(&digest::SHA256, &buffer[..chunk_len]);
-            checksums.push(STANDARD.encode(chunk_digest.as_ref()));
+            let chunk_digest = sum256(&buffer[..chunk_len]);
+            checksums.push(STANDARD.encode(chunk_digest));
             let size = u32::try_from(chunk_len)
                 .map_err(|_| Error::InvalidBlockMap("chunk size exceeds u32".into()))?;
             sizes.push(size);
@@ -133,7 +138,7 @@ impl BlockMap {
         Ok(BlockMapArtifact {
             blockmap,
             size: total_size,
-            sha512: STANDARD.encode(file_hasher.finish().as_ref()),
+            sha512: STANDARD.encode(file_hasher.sum()),
         })
     }
 
@@ -252,7 +257,7 @@ impl BlockMap {
         if expected.len() < 16 || expected.len() > 32 {
             return false;
         }
-        let actual = digest::digest(&digest::SHA256, chunk);
-        actual.as_ref().starts_with(&expected)
+        let actual = sum256(chunk);
+        actual.starts_with(&expected)
     }
 }

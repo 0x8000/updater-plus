@@ -4,8 +4,10 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use aws_lc_rs::digest;
 use clap::Parser;
+use crown::core::CoreWrite;
+use crown::hash::Hash;
+use crown::hash::sha256::new256;
 use semver::Version;
 use serde::Serialize;
 use updater_plus::{
@@ -216,18 +218,19 @@ impl BenchHarness {
 
 fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
     let mut reader = BufReader::with_capacity(HASH_READ_BUFFER_BYTES, File::open(path)?);
-    let mut ctx = digest::Context::new(&digest::SHA256);
+    let mut ctx = new256();
     let mut buf = vec![0u8; HASH_READ_BUFFER_BYTES];
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        ctx.update(&buf[..n]);
+        ctx.write_all(&buf[..n])
+            .expect("sha256 write is infallible");
     }
-    let hash = ctx.finish();
-    let mut hex = String::with_capacity(hash.as_ref().len() * 2);
-    for byte in hash.as_ref() {
+    let hash = ctx.sum();
+    let mut hex = String::with_capacity(hash.len() * 2);
+    for byte in hash {
         let _ = write!(&mut hex, "{byte:02x}");
     }
     Ok(hex)

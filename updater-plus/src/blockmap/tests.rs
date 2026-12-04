@@ -1,12 +1,25 @@
 use std::io::Read;
 
-use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
 use super::{BlockMap, BlockMapFile};
 use crate::Error;
 use crate::chunker::ChunkerConfig;
+
+// Independent FIPS 180-4 SHA-256 / SHA-512 test vectors (computed outside `crown`).
+const PAYLOAD_SHA512_B64: &str =
+    "IfkqAamyK4/Re60IGn0SvbWCnCgO/qVw1+5ZnzVRs13oDcRmuJ0VCrkvxFEG44QhWdBJyMF0I2yXmt2Fo9ssKg==";
+const EMPTY_SHA512_B64: &str =
+    "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+const ABC_SHA256_B64: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+const ABC_SHA512_B64: &str =
+    "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw==";
+const ELECTRON_CHUNK_SHA256: [u8; 32] = [
+    0x15, 0xd9, 0x8e, 0xa0, 0xa4, 0x4d, 0xc8, 0xf1, 0x6e, 0x62, 0x4b, 0x2d, 0x75, 0x5e, 0xe7, 0x5e,
+    0xed, 0xc9, 0x1f, 0xa5, 0x38, 0xd5, 0xdb, 0x20, 0x80, 0x03, 0xdf, 0xd3, 0x82, 0xe8, 0x04, 0xdc,
+];
+const ELECTRON_CHUNK_SHA256_24_B64: &str = "FdmOoKRNyPFuYkstdV7nXu3JH6U41dsg";
 
 struct ShortReader<'a> {
     data: &'a [u8],
@@ -47,8 +60,13 @@ fn generates_and_roundtrips_gzipped_and_raw_json_v2_blockmap() {
     assert_eq!(artifact.blockmap.total_size(), payload.len() as u64);
     assert_eq!(artifact.blockmap.version, "2");
 
-    let expected_sha512 = STANDARD.encode(digest::digest(&digest::SHA512, &payload).as_ref());
-    assert_eq!(artifact.sha512, expected_sha512);
+    assert_eq!(artifact.sha512, PAYLOAD_SHA512_B64);
+
+    let known = BlockMap::generate(b"abc".as_slice(), "file", ChunkerConfig::default())
+        .expect("generate known vector");
+    assert_eq!(known.blockmap.files[0].checksums, vec![ABC_SHA256_B64]);
+    assert_eq!(known.blockmap.files[0].sizes, vec![3]);
+    assert_eq!(known.sha512, ABC_SHA512_B64);
 
     let gzipped = artifact.blockmap.to_gzip_bytes().expect("gzip encode");
     assert!(gzipped.starts_with(&[0x1f, 0x8b]));
@@ -74,16 +92,27 @@ fn generates_and_roundtrips_gzipped_and_raw_json_v2_blockmap() {
 #[test]
 fn verifies_electron_truncated_sha256_and_rejects_short_or_invalid_hashes() {
     let chunk = b"electron blockmap compatibility payload";
-    let full = digest::digest(&digest::SHA256, chunk);
-    let truncated = STANDARD.encode(&full.as_ref()[..24]);
-    assert!(BlockMap::verify_chunk(chunk, &truncated));
-    assert!(!BlockMap::verify_chunk(b"tampered", &truncated));
+    assert!(BlockMap::verify_chunk(
+        chunk,
+        &STANDARD.encode(ELECTRON_CHUNK_SHA256)
+    ));
+    assert!(BlockMap::verify_chunk(chunk, ELECTRON_CHUNK_SHA256_24_B64));
+    assert!(BlockMap::verify_chunk(
+        chunk,
+        &STANDARD.encode(&ELECTRON_CHUNK_SHA256[..16])
+    ));
+    assert!(!BlockMap::verify_chunk(
+        b"tampered",
+        ELECTRON_CHUNK_SHA256_24_B64
+    ));
     assert!(!BlockMap::verify_chunk(chunk, ""));
     assert!(!BlockMap::verify_chunk(
         chunk,
-        &STANDARD.encode(&full.as_ref()[..15])
+        &STANDARD.encode(&ELECTRON_CHUNK_SHA256[..15])
     ));
-    assert!(!BlockMap::verify_chunk(chunk, &STANDARD.encode([0u8; 33])));
+    let mut oversized = [0u8; 33];
+    oversized[..32].copy_from_slice(&ELECTRON_CHUNK_SHA256);
+    assert!(!BlockMap::verify_chunk(chunk, &STANDARD.encode(oversized)));
     assert!(!BlockMap::verify_chunk(chunk, "not valid base64!!!"));
 }
 
@@ -214,6 +243,8 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
     let empty_artifact =
         BlockMap::generate(&[][..], "file", ChunkerConfig::default()).expect("empty generate");
     assert_eq!(empty_artifact.size, 0);
+    assert_eq!(empty_artifact.sha512, EMPTY_SHA512_B64);
     assert_eq!(empty_artifact.blockmap.total_size(), 0);
     assert_eq!(empty_artifact.blockmap.block_count(), 0);
+    assert!(empty_artifact.blockmap.files[0].checksums.is_empty());
 }

@@ -3,9 +3,11 @@ use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::str::FromStr;
 
-use aws_lc_rs::digest;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use crown::core::CoreWrite;
+use crown::hash::Hash;
+use crown::hash::sha512::{Sha512, new512, sum512};
 use lazy_regex::regex_captures;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use semver::Version;
@@ -180,14 +182,14 @@ impl ArtifactVerifier {
     /// Computes the base64-encoded SHA-512 digest of a file on disk.
     pub fn sha512_file(path: &Path) -> Result<String> {
         let reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, File::open(path)?);
-        let mut hasher = digest::Context::new(&digest::SHA512);
+        let mut hasher = new512();
         Self::stream_reader(reader, Some(&mut hasher), None)?;
-        Ok(STANDARD.encode(hasher.finish().as_ref()))
+        Ok(STANDARD.encode(hasher.sum()))
     }
 
     /// Computes the base64-encoded SHA-512 digest of an in-memory byte slice.
     pub fn sha512_bytes(data: &[u8]) -> String {
-        STANDARD.encode(digest::digest(&digest::SHA512, data).as_ref())
+        STANDARD.encode(sum512(data))
     }
 
     /// Validates a file on disk against all configured checksum and signature expectations.
@@ -257,15 +259,15 @@ impl ArtifactVerifier {
         let mut sha512 = expectation
             .sha512
             .as_deref()
-            .map(|expected| (expected, digest::Context::new(&digest::SHA512)));
+            .map(|expected| (expected, new512()));
         Self::stream_reader(
             reader,
             sha512.as_mut().map(|(_, hasher)| hasher),
             stream_verifier.as_mut().map(|(_, verifier)| verifier),
         )?;
 
-        if let Some((expected, hasher)) = sha512 {
-            Self::check_sha512(expected, STANDARD.encode(hasher.finish().as_ref()))?;
+        if let Some((expected, mut hasher)) = sha512 {
+            Self::check_sha512(expected, STANDARD.encode(hasher.sum()))?;
         }
 
         if let Some((signature, mut verifier)) = stream_verifier {
@@ -311,7 +313,7 @@ impl ArtifactVerifier {
 
     fn stream_reader<R: BufRead>(
         mut reader: R,
-        mut sha512: Option<&mut digest::Context>,
+        mut sha512: Option<&mut Sha512<64>>,
         mut minisign: Option<&mut StreamVerifier<'_>>,
     ) -> Result<()> {
         loop {
@@ -322,7 +324,7 @@ impl ArtifactVerifier {
                 Err(error) => return Err(error.into()),
             };
             if let Some(hasher) = sha512.as_deref_mut() {
-                hasher.update(chunk);
+                hasher.write_all(chunk).expect("sha512 write is infallible");
             }
             if let Some(verifier) = minisign.as_deref_mut() {
                 verifier.update(chunk);
