@@ -35,7 +35,7 @@ pub use blockmap::{BlockMap, BlockMapArtifact, BlockMapFile};
 pub use cache::{CachedPackageState, LocalBasePackage, PackageCache};
 pub use chunker::{ChunkerConfig, FastCdc};
 #[cfg(any(feature = "engine", feature = "native-installer"))]
-pub use config::{Config, WindowsConfig, WindowsInstallMode};
+pub use config::{Config, WindowsConfig, WindowsInstallMode, WindowsInstallerFlavor};
 #[cfg(feature = "http")]
 pub use downloader::DownloadRequest;
 #[cfg(feature = "engine")]

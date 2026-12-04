@@ -1,10 +1,73 @@
+use std::time::Duration;
+
 use futures_util::StreamExt;
 
 use crate::listener::{DownloadEvent, DownloadListener};
 use crate::planner::ByteRange;
 use crate::provider::{ByteStream, DownloadSession, RangeCapability, RangeFetchResult, RangePart};
 use crate::session::DiffSession;
-use crate::{Error, Result};
+use crate::{Error, Result, TransportErrorKind};
+
+#[derive(Clone, Copy)]
+struct RangeRetryPolicy {
+    max_retries: usize,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+}
+
+impl RangeRetryPolicy {
+    const DEFAULT: Self = Self {
+        max_retries: 3,
+        initial_backoff: Duration::from_millis(100),
+        max_backoff: Duration::from_millis(1_000),
+    };
+
+    fn backoff_for(&self, retry_index: usize) -> Duration {
+        let shift = retry_index.min(16) as u32;
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff)
+    }
+}
+
+fn is_retryable_range_error(error: &Error) -> bool {
+    matches!(
+        error.transport_kind(),
+        Some(
+            TransportErrorKind::Timeout
+                | TransportErrorKind::Unavailable
+                | TransportErrorKind::RateLimited
+        )
+    )
+}
+
+async fn fetch_ranges_with_retry(
+    session: &dyn DownloadSession,
+    ranges: Vec<ByteRange>,
+    policy: RangeRetryPolicy,
+) -> Result<RangeFetchResult> {
+    let mut attempt = 0usize;
+    loop {
+        match session.fetch_ranges(ranges.clone()).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) if is_retryable_range_error(&error) && attempt < policy.max_retries => {
+                let delay = policy.backoff_for(attempt);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    max_retries = policy.max_retries,
+                    range_count = ranges.len(),
+                    backoff_ms = delay.as_millis() as u64,
+                    error = %error,
+                    "transient range fetch failed; retrying"
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 pub(crate) struct FallbackDetail {
     pub(crate) reason: String,
@@ -96,7 +159,9 @@ pub(crate) async fn fetch_ranges_into_session<L: DownloadListener>(
                     )
                     .await;
                 }
-                match session.fetch_ranges(batch.to_vec()).await {
+                match fetch_ranges_with_retry(session, batch.to_vec(), RangeRetryPolicy::DEFAULT)
+                    .await
+                {
                     Ok(RangeFetchResult::Parts(parts)) => {
                         match write_parts_to_diff(diff_session, parts, listener).await {
                             Ok(updated) => diff_session = updated,
@@ -160,7 +225,7 @@ async fn fetch_single_ranges<L: DownloadListener>(
     };
 
     match apply_single_outcome(
-        session.fetch_ranges(vec![first]).await,
+        fetch_ranges_with_retry(session, vec![first], RangeRetryPolicy::DEFAULT).await,
         diff_session,
         listener,
     )
@@ -175,7 +240,7 @@ async fn fetch_single_ranges<L: DownloadListener>(
     }
 
     let mut stream = futures_util::stream::iter(rest.iter().copied())
-        .map(|range| session.fetch_ranges(vec![range]))
+        .map(|range| fetch_ranges_with_retry(session, vec![range], RangeRetryPolicy::DEFAULT))
         .buffer_unordered(max_concurrency.clamp(1, 16));
 
     while let Some(outcome) = stream.next().await {

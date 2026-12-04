@@ -17,6 +17,7 @@ mod auth;
 mod differential;
 mod fallback;
 mod hosting;
+mod retry;
 
 #[derive(Clone, Copy)]
 pub(super) enum ServerRangeMode {
@@ -29,6 +30,10 @@ pub(super) enum ServerRangeMode {
     AuthForbiddenRange,
     BlockmapForbidden,
     BlockmapUnauthorized,
+    TransientRange503OnSecond,
+    TransientRange503OnFirst,
+    PersistentRange503,
+    RangeError500FullOk,
 }
 
 #[derive(Clone)]
@@ -57,7 +62,7 @@ impl MockServerState {
 }
 
 async fn serve_artifact(State(state): State<MockServerState>, headers: HeaderMap) -> Response {
-    state.requests.fetch_add(1, Ordering::SeqCst);
+    let req_num = state.requests.fetch_add(1, Ordering::SeqCst) + 1;
     let range_str = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
@@ -73,6 +78,28 @@ async fn serve_artifact(State(state): State<MockServerState>, headers: HeaderMap
     }
     if matches!(state.mode, ServerRangeMode::AuthForbiddenRange) && range_str.is_some() {
         return (StatusCode::FORBIDDEN, "artifact range forbidden").into_response();
+    }
+    if matches!(state.mode, ServerRangeMode::TransientRange503OnSecond)
+        && range_str.is_some()
+        && req_num == 2
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, "transient range blip").into_response();
+    }
+    if matches!(state.mode, ServerRangeMode::TransientRange503OnFirst)
+        && range_str.is_some()
+        && req_num == 1
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transient first range blip",
+        )
+            .into_response();
+    }
+    if matches!(state.mode, ServerRangeMode::PersistentRange503) && range_str.is_some() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "persistent range failure").into_response();
+    }
+    if matches!(state.mode, ServerRangeMode::RangeError500FullOk) && range_str.is_some() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "non-retryable range 500").into_response();
     }
 
     let total = state.artifact.len();
@@ -101,7 +128,7 @@ async fn serve_artifact(State(state): State<MockServerState>, headers: HeaderMap
         })
         .collect();
 
-    if parsed.iter().any(|&(s, e)| s > e || e >= total) {
+    if parsed.is_empty() || parsed.iter().any(|&(s, e)| s > e || e >= total) {
         return (StatusCode::RANGE_NOT_SATISFIABLE, "range out of bounds").into_response();
     }
 

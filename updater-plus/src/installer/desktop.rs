@@ -3,7 +3,15 @@ use std::path::Path;
 use super::{InstallContext, UpdateInstaller};
 use crate::Result;
 
-/// OS-native desktop installer dispatching to Linux (AppImage/deb/rpm), macOS (`.app`), or Windows (NSIS/MSI).
+/// OS-native desktop installer dispatching to Linux (AppImage/deb/rpm), macOS (`.app`), or Windows (`.exe`/`.msi`).
+///
+/// # Platform notes
+///
+/// - **macOS**: In-place `.app` bundle replacement and elevated AppleScript swaps are incompatible
+///   with the macOS App Sandbox (including Mac App Store builds and sandboxed Developer ID apps).
+///   Sandboxed macOS applications should rely on the App Store or inject a custom
+///   [`UpdateInstaller`] (such as a Sparkle/XPC updater). Non-sandboxed macOS apps should relaunch
+///   promptly after installation completes.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DesktopInstaller;
 

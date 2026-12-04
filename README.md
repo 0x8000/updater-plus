@@ -80,6 +80,8 @@ async fn run_update(cache_dir: PathBuf, endpoint: Url) -> Result<()> {
 
 With default features (`http` + `native-installer`), `UpdaterBuilder` uses `PlatformInstaller::current()` automatically (delegating to `DesktopInstaller` on Linux/macOS/Windows, `AndroidInstaller` when configured with an `AndroidApkLauncher` on Android, and `UnsupportedInstaller` on unsupported targets).
 
+> **macOS note:** The built-in macOS `.app` installer performs in-place bundle replacement (with optional AppleScript elevation) and is **not compatible with the macOS App Sandbox** (Mac App Store or sandboxed Developer ID builds). Sandboxed macOS apps should distribute via the App Store or supply a custom `UpdateInstaller` (e.g. a Sparkle/XPC-based updater). Non-sandboxed macOS apps should relaunch promptly once installation completes.
+
 For **Tauri v3** applications, see [`tauri-plugin-updater-plus/README.md`](tauri-plugin-updater-plus/README.md).
 
 ## Generating Release Artifacts (`blockmap-gen`)
