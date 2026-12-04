@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.6.0](https://github.com/0x8000/updater-plus/compare/v0.5.1...v0.6.0) (2026-12-04)
+
+
+### Features
+
+* add single-pass streaming sha256 artifact verification ([0f96004](https://github.com/0x8000/updater-plus/commit/0f96004ea789e9993b7c21e9d0c9cbfc3f876eb0)), closes [#25](https://github.com/0x8000/updater-plus/issues/25)
+
+
+### Bug Fixes
+
+* harden verifier, range retries, and platform installers ([#28](https://github.com/0x8000/updater-plus/issues/28)) ([35c5193](https://github.com/0x8000/updater-plus/commit/35c5193166a366186845233d4890357e29a01044)), closes [#21](https://github.com/0x8000/updater-plus/issues/21) [#24](https://github.com/0x8000/updater-plus/issues/24) [#26](https://github.com/0x8000/updater-plus/issues/26)
+
 ## [0.5.1](https://github.com/0x8000/updater-plus/compare/v0.5.0...v0.5.1) (2026-11-29)
 
 
