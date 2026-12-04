@@ -24,6 +24,9 @@ pub struct ReleasePlatform {
     /// Optional base64-encoded SHA-512 checksum (Electron convention).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha512: Option<String>,
+    /// Optional hex (with optional `sha256:` prefix) or base64-encoded SHA-256 checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
     /// Optional total artifact byte size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u64>,
@@ -44,6 +47,12 @@ pub struct ReleasePlatform {
 }
 
 impl ReleasePlatform {
+    /// Returns true when at least one non-empty full-file checksum (`sha512` or `sha256`) is present.
+    pub fn has_checksum(&self) -> bool {
+        let non_empty = |digest: Option<&str>| digest.is_some_and(|s| !s.trim().is_empty());
+        non_empty(self.sha512.as_deref()) || non_empty(self.sha256.as_deref())
+    }
+
     /// Resolves the `.blockmap` URL, falling back to Electron's `{url}.blockmap` suffix convention.
     ///
     /// When deriving from `self.url`, query strings and fragments are stripped so path-bound
@@ -146,6 +155,7 @@ impl ReleaseManifest {
                     "url": platform.url,
                     "signature": platform.signature,
                     "sha512": platform.sha512,
+                    "sha256": platform.sha256,
                     "size": platform.size,
                     "blockmap_url": platform.blockmap_url,
                     "blockmap_size": platform.blockmap_size,
@@ -163,7 +173,8 @@ impl ReleaseManifest {
             .and_then(|mut segments| segments.next_back())
             .filter(|segment| !segment.is_empty())
             .unwrap_or(platform.url.as_str());
-        let sha512 = platform.sha512.as_deref().unwrap_or("");
+        let sha512 = platform.sha512.as_deref().filter(|s| !s.trim().is_empty());
+        let sha256 = platform.sha256.as_deref().filter(|s| !s.trim().is_empty());
         let release_date = self
             .formatted_pub_date()
             .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string());
@@ -172,8 +183,15 @@ impl ReleaseManifest {
             format!("version: {}", self.version),
             "files:".to_string(),
             format!("  - url: {file_ref}"),
-            format!("    sha512: {sha512}"),
         ];
+        if let Some(digest) = sha512 {
+            lines.push(format!("    sha512: {digest}"));
+        } else if sha256.is_none() {
+            lines.push("    sha512: ".to_string());
+        }
+        if let Some(digest) = sha256 {
+            lines.push(format!("    sha256: {}", format_yaml_scalar(digest)));
+        }
         if let Some(size) = platform.size {
             lines.push(format!("    size: {size}"));
         }
@@ -185,7 +203,14 @@ impl ReleaseManifest {
             lines.push(format!("    blockMapUrl: '{escaped_map}'"));
         }
         lines.push(format!("path: {file_ref}"));
-        lines.push(format!("sha512: {sha512}"));
+        if let Some(digest) = sha512 {
+            lines.push(format!("sha512: {digest}"));
+        } else if sha256.is_none() {
+            lines.push("sha512: ".to_string());
+        }
+        if let Some(digest) = sha256 {
+            lines.push(format!("sha256: {}", format_yaml_scalar(digest)));
+        }
         lines.push(format!("releaseDate: '{release_date}'"));
         if let Some(notes) = &self.notes {
             if notes.contains(['\n', '\r']) {
@@ -215,6 +240,7 @@ impl ReleaseManifest {
             url: Option<Url>,
             signature: Option<String>,
             sha512: Option<String>,
+            sha256: Option<String>,
             size: Option<u64>,
             #[serde(alias = "blockMapUrl")]
             blockmap_url: Option<Url>,
@@ -244,6 +270,7 @@ impl ReleaseManifest {
                 url,
                 signature: parsed.signature,
                 sha512: parsed.sha512,
+                sha256: parsed.sha256,
                 size: parsed.size,
                 blockmap_url: parsed.blockmap_url,
                 blockmap_size: parsed.blockmap_size,
@@ -257,5 +284,13 @@ impl ReleaseManifest {
             platforms,
             raw_json,
         })
+    }
+}
+
+fn format_yaml_scalar(value: &str) -> String {
+    if value.contains([':', '\'', '"', '\n', '\r', ' ', '\t']) {
+        format!("'{}'", value.replace('\'', "''"))
+    } else {
+        value.to_string()
     }
 }

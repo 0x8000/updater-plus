@@ -1,13 +1,7 @@
-use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Parser;
-use crown::core::CoreWrite;
-use crown::hash::Hash;
-use crown::hash::sha256::new256;
 use semver::Version;
 use serde::Serialize;
 use updater_plus::{
@@ -17,8 +11,6 @@ use updater_plus::{
 mod server;
 
 use server::{BenchServer, PublishedHop};
-
-const HASH_READ_BUFFER_BYTES: usize = 256 * 1024;
 
 #[derive(Parser)]
 #[command(about = "Run a real local HTTP blockmap differential update benchmark")]
@@ -115,7 +107,7 @@ impl BenchHarness {
             BlockMap::generate_from_path(&hop.target_path, ChunkerConfig::default())?;
         let new_blockmap_gz = new_artifact.blockmap.to_gzip_bytes()?;
         let gen_ms = gen_start.elapsed().as_millis();
-        let expected_sha256 = sha256_file_hex(&hop.target_path)?;
+        let expected_sha256 = new_artifact.sha256;
 
         let current_ver = Version::new(0, hop.index as u64, 0);
         let next_ver = Version::new(0, (hop.index + 1) as u64, 0);
@@ -163,7 +155,7 @@ impl BenchHarness {
         let update_ms = update_start.elapsed().as_millis();
 
         let actual_sha512 = ArtifactVerifier::sha512_file(&downloaded.path)?;
-        let actual_sha256 = sha256_file_hex(&downloaded.path)?;
+        let actual_sha256 = ArtifactVerifier::sha256_file(&downloaded.path)?;
         let actual_len = std::fs::metadata(&downloaded.path)?.len();
         if actual_len != new_artifact.size {
             return Err(format!(
@@ -214,26 +206,6 @@ impl BenchHarness {
             sha512_verified,
         })
     }
-}
-
-fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
-    let mut reader = BufReader::with_capacity(HASH_READ_BUFFER_BYTES, File::open(path)?);
-    let mut ctx = new256();
-    let mut buf = vec![0u8; HASH_READ_BUFFER_BYTES];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        ctx.write_all(&buf[..n])
-            .expect("sha256 write is infallible");
-    }
-    let hash = ctx.sum();
-    let mut hex = String::with_capacity(hash.len() * 2);
-    for byte in hash {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok(hex)
 }
 
 fn saved_percent(total_bytes: u64, transferred_bytes: u64) -> f64 {

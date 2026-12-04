@@ -122,6 +122,7 @@ impl Cli {
                         "blockmap": out_path,
                         "size": artifact.size,
                         "sha512": artifact.sha512,
+                        "sha256": artifact.sha256,
                         "blockmapSize": encoded.len(),
                         "blockCount": artifact.blockmap.block_count(),
                     }))?
@@ -150,6 +151,7 @@ impl Cli {
                     url,
                     signature,
                     sha512: Some(artifact.sha512),
+                    sha256: Some(artifact.sha256),
                     size: Some(artifact.size),
                     blockmap_url: None,
                     blockmap_size: Some(encoded.len() as u64),

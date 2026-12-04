@@ -23,7 +23,8 @@ impl FullSession {
         version: impl Into<String>,
         policy: VerifyPolicy,
     ) -> Result<Self> {
-        Self::open_with_expectation(cache, version.into(), policy.to_expectation())
+        let expectation = policy.validated_expectation()?;
+        Self::open_with_expectation(cache, version.into(), expectation)
     }
 
     pub(crate) fn open_with_expectation(

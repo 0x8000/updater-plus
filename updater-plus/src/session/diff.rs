@@ -64,6 +64,7 @@ impl DiffSession {
         policy: VerifyPolicy,
         max_range_gap: u64,
     ) -> Result<(Self, DiffPlanInfo)> {
+        let expectation = policy.validated_expectation()?;
         let base = cache.load_base().ok_or_else(|| {
             Error::DifferentialTransfer(
                 "no local base package available for differential session".into(),
@@ -78,7 +79,7 @@ impl DiffSession {
             cache,
             version: version.into(),
             remote_blockmap,
-            expectation: policy.to_expectation(),
+            expectation,
         };
         Self::open_with_plan(params, &base.package_path, &plan)
     }

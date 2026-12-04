@@ -13,6 +13,7 @@ use crate::{Error, Result};
 struct YamlFileEntry {
     url: Option<String>,
     sha512: Option<String>,
+    sha256: Option<String>,
     size: Option<u64>,
     blockmap_size: Option<u64>,
     blockmap_url: Option<String>,
@@ -25,6 +26,7 @@ impl ElectronYamlParser {
         let mut version: Option<String> = None;
         let mut top_path: Option<String> = None;
         let mut top_sha512: Option<String> = None;
+        let mut top_sha256: Option<String> = None;
         let mut release_date: Option<String> = None;
         let mut release_notes: Option<String> = None;
         let mut files: Vec<YamlFileEntry> = Vec::new();
@@ -62,6 +64,7 @@ impl ElectronYamlParser {
                     "version" => version = Some(value),
                     "path" => top_path = Some(value),
                     "sha512" => top_sha512 = Some(value),
+                    "sha256" => top_sha256 = Some(value),
                     "releaseDate" => release_date = Some(value),
                     "releaseNotes" => release_notes = Some(value),
                     _ => {}
@@ -110,6 +113,7 @@ impl ElectronYamlParser {
             url: resolved_url,
             signature: None,
             sha512: selected.sha512.or(top_sha512),
+            sha256: selected.sha256.or(top_sha256),
             size: selected.size,
             blockmap_url: resolved_blockmap,
             blockmap_size: selected.blockmap_size,
@@ -120,6 +124,7 @@ impl ElectronYamlParser {
             "pub_date": release_date,
             "url": platform.url,
             "sha512": platform.sha512,
+            "sha256": platform.sha256,
             "size": platform.size,
             "blockmap_url": platform.blockmap_url,
             "blockmap_size": platform.blockmap_size,
@@ -168,6 +173,7 @@ impl ElectronYamlParser {
         match key {
             "url" => entry.url = Some(value.to_string()),
             "sha512" => entry.sha512 = Some(value.to_string()),
+            "sha256" => entry.sha256 = Some(value.to_string()),
             "size" => entry.size = value.parse().ok(),
             "blockMapSize" => entry.blockmap_size = value.parse().ok(),
             "blockMapUrl" => entry.blockmap_url = Some(value.to_string()),

@@ -129,7 +129,7 @@ pub struct ResolveContext {
     pub arch: String,
     /// Optional active bundle type name (e.g. `"appimage"`, `"deb"`, `"rpm"`).
     pub bundle_type: Option<String>,
-    /// When true, manifests omitting `sha512` are invalid because no minisign pubkey is configured.
+    /// When true, manifests omitting both `sha512` and `sha256` are invalid because no minisign pubkey is configured.
     pub require_checksum: bool,
     /// Per-call transport overrides.
     pub overrides: TransferOverrides,
@@ -150,6 +150,8 @@ pub struct ResolvedRelease {
     pub blockmap: Option<ArtifactId>,
     /// Optional base64-encoded SHA-512 checksum.
     pub sha512: Option<String>,
+    /// Optional hex (with optional `sha256:` prefix) or base64-encoded SHA-256 checksum.
+    pub sha256: Option<String>,
     /// Optional base64-encoded minisign signature.
     pub signature: Option<String>,
     /// Optional expected artifact byte length.
@@ -159,6 +161,12 @@ pub struct ResolvedRelease {
 }
 
 impl ResolvedRelease {
+    /// Returns true when at least one non-empty full-file checksum (`sha512` or `sha256`) is present.
+    pub fn has_checksum(&self) -> bool {
+        let non_empty = |digest: Option<&str>| digest.is_some_and(|s| !s.trim().is_empty());
+        non_empty(self.sha512.as_deref()) || non_empty(self.sha256.as_deref())
+    }
+
     /// Formats `pub_date` as an RFC 3339 string when present.
     pub fn formatted_pub_date(&self) -> Option<String> {
         self.pub_date.and_then(|date| date.format(&Rfc3339).ok())

@@ -272,14 +272,9 @@ impl Updater {
         if !self.should_install(&release.version) {
             return Ok(None);
         }
-        if self.config.pubkey.is_none()
-            && release
-                .sha512
-                .as_deref()
-                .is_none_or(|digest| digest.trim().is_empty())
-        {
+        if self.config.pubkey.is_none() && !release.has_checksum() {
             return Err(Error::InvalidManifest(
-                "manifest platform must provide non-empty `sha512` when `pubkey` is not configured"
+                "manifest platform must provide non-empty `sha512` or `sha256` when `pubkey` is not configured"
                     .into(),
             ));
         }
@@ -294,6 +289,7 @@ impl Updater {
             artifact: release.artifact,
             blockmap: release.blockmap,
             sha512: release.sha512,
+            sha256: release.sha256,
             signature: release.signature,
             size: release.size,
             provider: Arc::clone(&self.provider),

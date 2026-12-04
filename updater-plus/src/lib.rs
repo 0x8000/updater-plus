@@ -72,4 +72,4 @@ pub use session::{DiffPlanInfo, DiffSession, DownloadedPackage, FullSession};
 #[cfg(feature = "engine")]
 pub use updater::{TargetResolver, Update, Updater, UpdaterBuilder};
 #[cfg(feature = "engine")]
-pub use verifier::{ArtifactVerifier, VerifyExpectation, VerifyPolicy};
+pub use verifier::{ArtifactVerifier, Checksum, VerifyExpectation, VerifyPolicy};

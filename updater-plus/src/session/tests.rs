@@ -4,7 +4,7 @@ use crate::blockmap::BlockMap;
 use crate::cache::PackageCache;
 use crate::chunker::ChunkerConfig;
 use crate::listener::DownloadMode;
-use crate::verifier::{ArtifactVerifier, VerifyExpectation, VerifyPolicy};
+use crate::verifier::{ArtifactVerifier, Checksum, VerifyExpectation, VerifyPolicy};
 
 fn synthetic_pair() -> (Vec<u8>, Vec<u8>) {
     let mut state = 0x1234_5678u64;
@@ -32,9 +32,7 @@ fn diff_session_handles_out_of_order_duplicate_overlapping_and_interior_split_wr
             cache.clone(),
             "0.2.0",
             v2_art.blockmap.clone(),
-            VerifyPolicy::Sha512 {
-                expected: v2_art.sha512.clone(),
-            },
+            VerifyPolicy::sha512(v2_art.sha512.clone()),
             0,
         ),
         Err(Error::DifferentialTransfer(_))
@@ -44,9 +42,7 @@ fn diff_session_handles_out_of_order_duplicate_overlapping_and_interior_split_wr
     std::fs::write(&v1_path, &v1).expect("write v1");
     cache.seed_from_file(&v1_path, "0.1.0").expect("seed");
 
-    let policy = VerifyPolicy::Sha512 {
-        expected: v2_art.sha512.clone(),
-    };
+    let policy = VerifyPolicy::sha512(v2_art.sha512.clone());
     let (mut session, plan) =
         DiffSession::open(cache.clone(), "0.2.0", v2_art.blockmap, policy, 0).expect("open diff");
     assert!(plan.reused_bytes > 0);
@@ -151,9 +147,7 @@ fn diff_session_rejects_incomplete_or_tampered_transfer_and_preserves_cache() {
     std::fs::write(&v1_path, &v1).expect("write v1");
     cache.seed_from_file(&v1_path, "0.1.0").expect("seed");
 
-    let policy = VerifyPolicy::Sha512 {
-        expected: v2_art.sha512.clone(),
-    };
+    let policy = VerifyPolicy::sha512(v2_art.sha512.clone());
     let (mut session, plan) = DiffSession::open(
         cache.clone(),
         "0.2.0",
@@ -212,7 +206,7 @@ fn diff_session_rejects_incomplete_or_tampered_transfer_and_preserves_cache() {
 fn full_session_verifies_streams_rejects_tampering_and_unverified_policy() {
     assert!(matches!(
         VerifyPolicy::from_expectation(&VerifyExpectation::default()),
-        Err(Error::InvalidConfig(ref msg)) if msg.contains("sha512 or minisign pubkey")
+        Err(Error::InvalidConfig(ref msg)) if msg.contains("sha512, sha256, or minisign pubkey")
     ));
     assert!(matches!(
         VerifyPolicy::from_expectation(&VerifyExpectation {
@@ -241,6 +235,7 @@ fn full_session_verifies_streams_rejects_tampering_and_unverified_policy() {
     assert_eq!(
         VerifyPolicy::from_expectation(&VerifyExpectation {
             sha512: Some("hash-b64".into()),
+            sha256: None,
             pubkey: Some("pk-b64".into()),
             signature: Some("sig-b64".into()),
             announced_version: "1.2.3".into(),
@@ -248,7 +243,7 @@ fn full_session_verifies_streams_rejects_tampering_and_unverified_policy() {
         })
         .expect("both policy"),
         VerifyPolicy::Both {
-            sha512: "hash-b64".into(),
+            checksum: Checksum::Sha512("hash-b64".into()),
             pubkey: "pk-b64".into(),
             signature: "sig-b64".into(),
             announced_version: "1.2.3".into(),
@@ -261,14 +256,16 @@ fn full_session_verifies_streams_rejects_tampering_and_unverified_policy() {
     let temp = tempfile::tempdir().expect("temp dir");
     let cache = PackageCache::with_appimage_fallback(temp.path().join("cache"), None);
 
-    let mut session = FullSession::open(
-        cache.clone(),
-        "1.0.0",
-        VerifyPolicy::Sha512 {
-            expected: sha512.clone(),
-        },
-    )
-    .expect("open full");
+    // Blank policy fails fast on session open before creating cache directory or staging files.
+    assert!(matches!(
+        FullSession::open(cache.clone(), "1.0.0", VerifyPolicy::sha256("   ")),
+        Err(Error::InvalidConfig(_))
+    ));
+    assert!(!temp.path().join("cache").exists());
+
+    let mut session =
+        FullSession::open(cache.clone(), "1.0.0", VerifyPolicy::sha512(sha512.clone()))
+            .expect("open full");
     for chunk in payload.chunks(7) {
         session.write_chunk(chunk).expect("write chunk");
     }
@@ -279,12 +276,8 @@ fn full_session_verifies_streams_rejects_tampering_and_unverified_policy() {
     assert_eq!(cache.state().expect("state").version, "1.0.0");
 
     // Tampered full push must fail verification and leave 1.0.0 cache untouched.
-    let mut bad_session = FullSession::open(
-        cache.clone(),
-        "2.0.0",
-        VerifyPolicy::Sha512 { expected: sha512 },
-    )
-    .expect("open bad full");
+    let mut bad_session = FullSession::open(cache.clone(), "2.0.0", VerifyPolicy::sha512(sha512))
+        .expect("open bad full");
     bad_session.write_chunk(b"corrupted bytes").expect("write");
     assert!(matches!(
         bad_session.finish_and_verify(None),
@@ -294,5 +287,106 @@ fn full_session_verifies_streams_rejects_tampering_and_unverified_policy() {
     assert_eq!(
         std::fs::read(temp.path().join("cache/current.pkg")).expect("read"),
         payload
+    );
+}
+
+#[test]
+fn diff_and_full_sessions_verify_using_sha256_only_policy() {
+    let (v1, v2) = synthetic_pair();
+    let v2_art = BlockMap::generate(v2.as_slice(), "file", ChunkerConfig::default()).expect("map");
+    let temp = tempfile::tempdir().expect("temp dir");
+    let cache = PackageCache::with_appimage_fallback(temp.path().join("cache"), None);
+
+    let mut full = FullSession::open(
+        cache.clone(),
+        "0.1.0",
+        VerifyPolicy::sha256(ArtifactVerifier::sha256_bytes(&v1)),
+    )
+    .expect("open sha256 full");
+    full.write_chunk(&v1).expect("write v1");
+    let seeded = full.finish_and_verify(None).expect("commit v1");
+    assert_eq!(std::fs::read(&seeded.path).expect("read v1"), v1);
+
+    // Tampered FullSession under SHA-256 policy fails and preserves 0.1.0 cache.
+    let mut bad_full = FullSession::open(
+        cache.clone(),
+        "0.1.5",
+        VerifyPolicy::sha256(v2_art.sha256.clone()),
+    )
+    .expect("open bad sha256 full");
+    bad_full.write_chunk(&v1).expect("write wrong bytes");
+    assert!(matches!(
+        bad_full.finish_and_verify(None),
+        Err(Error::ChecksumMismatch { .. })
+    ));
+    assert_eq!(cache.state().expect("state").version, "0.1.0");
+    assert_eq!(
+        std::fs::read(temp.path().join("cache/current.pkg")).expect("read"),
+        v1
+    );
+
+    // Blank policy on DiffSession fails fast before staging.
+    assert!(matches!(
+        DiffSession::open(
+            cache.clone(),
+            "0.2.0",
+            v2_art.blockmap.clone(),
+            VerifyPolicy::sha256("   "),
+            0,
+        ),
+        Err(Error::InvalidConfig(_))
+    ));
+
+    // Tampered DiffSession under SHA-256 policy fails and preserves 0.1.0 cache.
+    let (mut bad_diff, bad_plan) = DiffSession::open(
+        cache.clone(),
+        "0.2.0",
+        v2_art.blockmap.clone(),
+        VerifyPolicy::sha256(format!("sha256:{}", v2_art.sha256)),
+        0,
+    )
+    .expect("open bad sha256 diff");
+    for (idx, range) in bad_plan.missing_ranges.iter().enumerate() {
+        let mut slice = v2[range.start as usize..=range.end as usize].to_vec();
+        if idx == 0 {
+            slice[0] ^= 0xff;
+        }
+        bad_diff
+            .write_range(range.start, &slice)
+            .expect("write tampered");
+    }
+    assert!(matches!(
+        bad_diff.finish_and_verify(),
+        Err(Error::ChecksumMismatch { .. })
+    ));
+    assert_eq!(cache.state().expect("state").version, "0.1.0");
+    assert_eq!(
+        std::fs::read(temp.path().join("cache/current.pkg")).expect("read"),
+        v1
+    );
+
+    let (mut diff, plan) = DiffSession::open(
+        cache.clone(),
+        "0.2.0",
+        v2_art.blockmap,
+        VerifyPolicy::sha256(format!("sha256:{}", v2_art.sha256)),
+        0,
+    )
+    .expect("open sha256 diff");
+    assert!(plan.reused_bytes > 0);
+    for range in &plan.missing_ranges {
+        diff.write_range(range.start, &v2[range.start as usize..=range.end as usize])
+            .expect("write range");
+    }
+    let pkg = diff.finish_and_verify().expect("commit v2 with sha256");
+    assert_eq!(pkg.summary.mode, DownloadMode::Differential);
+    assert!(pkg.summary.downloaded_bytes < v2.len() as u64);
+    assert_eq!(std::fs::read(&pkg.path).expect("read v2"), v2);
+    let state = cache.state().expect("state");
+    assert_eq!(state.version, "0.2.0");
+    assert_eq!(state.sha512, None);
+    assert_eq!(
+        state.sha256.as_deref(),
+        Some(format!("sha256:{}", v2_art.sha256).as_str())
     );
 }

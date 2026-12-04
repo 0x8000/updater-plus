@@ -6,6 +6,7 @@ use super::{ArtifactVerifier, VerifyExpectation, VerifyPolicy};
 use crate::Error;
 
 mod minisign;
+mod sha256;
 mod signed_version;
 
 const KNOWN_PAYLOAD: &[u8] = b"updater-plus blockmap payload";
@@ -115,13 +116,8 @@ fn verifies_file_sha512_empty_large_and_fails_closed_on_empty_expectations() {
         },
     )
     .expect("known SHA-512 matches");
-    ArtifactVerifier::verify_file_with_policy(
-        file.path(),
-        &VerifyPolicy::Sha512 {
-            expected: KNOWN_SHA512.into(),
-        },
-    )
-    .expect("policy SHA-512 matches");
+    ArtifactVerifier::verify_file_with_policy(file.path(), &VerifyPolicy::sha512(KNOWN_SHA512))
+        .expect("policy SHA-512 matches");
 
     let err = ArtifactVerifier::verify_file(
         file.path(),

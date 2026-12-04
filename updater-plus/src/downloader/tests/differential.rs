@@ -161,11 +161,11 @@ async fn recovers_when_cached_local_blocks_are_corrupted_on_disk() {
     let downloader =
         DifferentialDownloader::http(HeaderMap::new(), cache, TransferOptions::default())
             .expect("downloader");
-    // Unverified request (no sha512 and no pubkey) must fail closed before downloading.
+    // Unverified request (no sha512, no sha256, and no pubkey) must fail closed before downloading.
     let unverified_req = make_request(&base_url, v2.len() as u64, None);
     assert!(matches!(
         downloader.download(&unverified_req, &DummyListener).await,
-        Err(crate::Error::InvalidConfig(ref msg)) if msg.contains("sha512 or minisign pubkey")
+        Err(crate::Error::InvalidConfig(ref msg)) if msg.contains("sha512, sha256, or minisign pubkey")
     ));
     assert_eq!(state.requests.load(Ordering::SeqCst), 0);
 
@@ -180,5 +180,48 @@ async fn recovers_when_cached_local_blocks_are_corrupted_on_disk() {
         ranges_cover_offset(&state.received_ranges.lock().expect("lock"), 300_000),
         "corrupted local offset 300_000 must be re-fetched over HTTP"
     );
+    assert_eq!(std::fs::read(&result.path).expect("read"), v2);
+}
+
+#[tokio::test]
+async fn differential_download_verifies_with_sha256_only_expectation() {
+    let (v1, v2) = build_v1_and_v2();
+    let v2_artifact =
+        BlockMap::generate(v2.as_slice(), "file", ChunkerConfig::default()).expect("v2 map");
+    let state = MockServerState::new(
+        v2.clone(),
+        Some(v2_artifact.blockmap.to_gzip_bytes().expect("gz")),
+        ServerRangeMode::MultipartAndSingle,
+    );
+    let base_url = spawn_server(state.clone()).await;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let cache = seeded_cache(&temp, &v1);
+    let downloader =
+        DifferentialDownloader::http(HeaderMap::new(), cache.clone(), TransferOptions::default())
+            .expect("downloader");
+
+    // Mismatched SHA-256 must fail with ChecksumMismatch without corrupting the 0.1.0 cache.
+    let mut bad_request = make_request(&base_url, v2.len() as u64, None);
+    bad_request.verification.sha256 = Some("0".repeat(64));
+    assert!(matches!(
+        downloader.download(&bad_request, &DummyListener).await,
+        Err(crate::Error::ChecksumMismatch { .. })
+    ));
+    assert_eq!(cache.state().expect("state").version, "0.1.0");
+    assert_eq!(
+        std::fs::read(temp.path().join("cache/current.pkg")).expect("read cached v1"),
+        v1
+    );
+
+    let mut request = make_request(&base_url, v2.len() as u64, None);
+    request.verification.sha256 = Some(v2_artifact.sha256);
+
+    let result = downloader
+        .download(&request, &DummyListener)
+        .await
+        .expect("sha256-only differential download");
+    assert_eq!(result.summary.mode, DownloadMode::Differential);
+    assert!(result.summary.saved_percent > 75.0);
     assert_eq!(std::fs::read(&result.path).expect("read"), v2);
 }
