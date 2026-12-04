@@ -37,9 +37,8 @@ runs:
       with:
         tool: cross
 
-    - name: Enable static CRT and prebuilt NASM for Windows builds
+    - name: Enable static CRT for Windows builds
       if: ${{ endsWith(inputs.target, 'windows-msvc') }}
       shell: bash
       run: |
         echo "RUSTFLAGS=${RUSTFLAGS} -C target-feature=+crt-static" >> "${GITHUB_ENV}"
-        echo "AWS_LC_SYS_PREBUILT_NASM=1" >> "${GITHUB_ENV}"

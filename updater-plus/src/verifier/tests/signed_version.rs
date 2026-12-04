@@ -13,15 +13,14 @@ const BLAKE2B_512_TEST: [u8; 64] = [
 ];
 
 fn make_versioned_minisign(prehashed: bool, trusted_comment: &str) -> (String, String) {
-    use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
-
-    let key_pair = Ed25519KeyPair::from_seed_unchecked(&[0x42; 32]).expect("ed25519 seed");
+    let secret = [0x42; 32];
+    let public_key = crown::ed25519::public_from_secret(&secret);
     let key_id = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
 
     let mut pub_bin = Vec::with_capacity(42);
     pub_bin.extend_from_slice(b"Ed");
     pub_bin.extend_from_slice(&key_id);
-    pub_bin.extend_from_slice(key_pair.public_key().as_ref());
+    pub_bin.extend_from_slice(&public_key);
     let pubkey_text = format!(
         "untrusted comment: minisign public key\n{}",
         STANDARD.encode(&pub_bin)
@@ -32,21 +31,21 @@ fn make_versioned_minisign(prehashed: bool, trusted_comment: &str) -> (String, S
     } else {
         (b"Ed", b"test")
     };
-    let sig_bytes = key_pair.sign(message);
+    let sig_bytes = crown::ed25519::sign(&secret, message);
     let mut sig_bin = Vec::with_capacity(74);
     sig_bin.extend_from_slice(alg);
     sig_bin.extend_from_slice(&key_id);
-    sig_bin.extend_from_slice(sig_bytes.as_ref());
+    sig_bin.extend_from_slice(&sig_bytes);
 
     let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
-    global_msg.extend_from_slice(sig_bytes.as_ref());
+    global_msg.extend_from_slice(&sig_bytes);
     global_msg.extend_from_slice(trusted_comment.as_bytes());
-    let global_sig = key_pair.sign(&global_msg);
+    let global_sig = crown::ed25519::sign(&secret, &global_msg);
 
     let sig_text = format!(
         "untrusted comment: minisign signature\n{}\ntrusted comment: {trusted_comment}\n{}",
         STANDARD.encode(&sig_bin),
-        STANDARD.encode(global_sig.as_ref()),
+        STANDARD.encode(global_sig),
     );
     (STANDARD.encode(pubkey_text), STANDARD.encode(sig_text))
 }

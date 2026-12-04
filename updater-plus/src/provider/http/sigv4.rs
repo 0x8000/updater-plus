@@ -1,7 +1,10 @@
 use std::fmt;
 use std::sync::Arc;
 
-use aws_lc_rs::{digest, hmac};
+use crown::core::CoreWrite;
+use crown::hash::Hash;
+use crown::hash::sha256::{new256, sum256};
+use crown::mac::hmac;
 use http::HeaderValue;
 use http::header::{AUTHORIZATION, HOST, HeaderName};
 use time::OffsetDateTime;
@@ -89,7 +92,7 @@ where
 }
 
 /// Lightweight AWS Signature Version 4 (`AWS4-HMAC-SHA256`) per-hop [`HttpAuthorizer`]
-/// implemented directly over `aws-lc-rs` with zero `aws-sdk-s3` dependency overhead.
+/// implemented directly over `crown` with zero `aws-sdk-s3` dependency overhead.
 ///
 /// Works with AWS S3, Cloudflare R2, MinIO, Aliyun OSS (S3-compatible endpoint), and GCS HMAC.
 #[derive(Debug, Clone)]
@@ -203,8 +206,7 @@ impl SigV4Authorizer {
             UNSIGNED_PAYLOAD,
         );
 
-        let canonical_hash =
-            hex_encode(digest::digest(&digest::SHA256, canonical_request.as_bytes()).as_ref());
+        let canonical_hash = hex_encode(&sum256(canonical_request.as_bytes()));
         let credential_scope =
             format!("{date_stamp}/{}/{}/aws4_request", self.region, self.service);
         let string_to_sign =
@@ -276,11 +278,10 @@ impl S3Provider {
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let tag = hmac::sign(&signing_key, data);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(tag.as_ref());
-    out
+    let mut mac = hmac::new(new256, key);
+    mac.write_all(data)
+        .expect("hmac-sha256 write is infallible");
+    mac.sum()
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

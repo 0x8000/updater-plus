@@ -18,6 +18,8 @@ const TEST_PAYLOAD_SHA512: &str =
     "7iaw3Ur350mqGo7jwQrpkj9hiYB3Lkc/iBml1JQODbJ6wYX4oOHV+E+IvIh/1nsUNzLDBMxfqa2Ob1f1ACio/w==";
 const TAMPERED_PAYLOAD_SHA512: &str =
     "cuAwXT/PythKA+fBkD6RIWKVBJHm0MfQ4jagTBgAgVVCy3Y8miUa0BwcTXLWq6npJgXi7Ze0Y/a5CNpY2Mt4cA==";
+const LARGE_PAYLOAD_SHA512: &str =
+    "ARakB4DnPm0MHf6SH5Moxt6Sn0Pi3pkKqLBgHaM1ZZsE3YsBfZjoU73u2NzbetFyjz/hbYP0m2Pc/K6y1jdFBg==";
 
 #[derive(Default)]
 struct ReadStats {
@@ -146,20 +148,14 @@ fn verifies_file_sha512_empty_large_and_noop_expectations() {
 
     let large: Vec<u8> = (0..600 * 1024).map(|i| (i % 251) as u8).collect();
     std::fs::write(file.path(), &large).expect("write large");
-    let expected_large_sha512 = {
-        use aws_lc_rs::digest;
-        use base64::Engine;
-        base64::engine::general_purpose::STANDARD
-            .encode(digest::digest(&digest::SHA512, &large).as_ref())
-    };
     assert_eq!(
         ArtifactVerifier::sha512_file(file.path()).expect("stream hash"),
-        expected_large_sha512
+        LARGE_PAYLOAD_SHA512
     );
     ArtifactVerifier::verify_file(
         file.path(),
         &VerifyExpectation {
-            sha512: Some(expected_large_sha512),
+            sha512: Some(LARGE_PAYLOAD_SHA512.into()),
             announced_version: "0.2.0".into(),
             ..Default::default()
         },

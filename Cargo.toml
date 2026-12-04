@@ -11,11 +11,11 @@ repository = "https://github.com/0x8000/updater-plus"
 homepage = "https://github.com/0x8000/updater-plus"
 
 [workspace.dependencies]
-aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crown = { version = "0.31.1", default-features = false }
 document-features = "0.2"
 flate2 = "1"
 futures-util = "0.3"
