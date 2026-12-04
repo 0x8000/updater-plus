@@ -105,9 +105,15 @@ if (update) {
 
 On Android, the plugin resolves `android-{arch}-apk`, `android-{arch}`,
 `android-universal`, and `android` manifest targets, uses the installed base APK
-as a differential blockmap cache fallback, and hands verified `.apk` packages to
-the system package installer via a dedicated `FileProvider` (requesting
-`REQUEST_INSTALL_PACKAGES` on Android 8+ when needed).
+as a differential blockmap cache fallback, and streams verified `.apk` packages
+into Android's `PackageInstaller.Session` (requesting `REQUEST_INSTALL_PACKAGES`
+on Android 8+ when needed).
+
+On macOS, the built-in `.app` installer replaces the bundle in place (with
+optional AppleScript elevation) and is incompatible with the macOS App Sandbox
+(Mac App Store or sandboxed Developer ID builds); relaunch promptly after
+`downloadAndInstall()` finishes, or inject a custom `UpdateInstaller` if your
+app is sandboxed or defers replacement until exit.
 
 ## Generating Release Artifacts (`blockmap-gen`)
 

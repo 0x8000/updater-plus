@@ -193,22 +193,36 @@ impl ArtifactVerifier {
     }
 
     /// Validates a file on disk against all configured checksum and signature expectations.
+    ///
+    /// Fails closed with [`Error::InvalidConfig`] when neither a non-empty SHA-512 checksum nor
+    /// a minisign public key is configured.
     pub fn verify_file(path: &Path, expectation: &VerifyExpectation) -> Result<()> {
-        if expectation.sha512.is_none() && expectation.pubkey.is_none() {
-            return Ok(());
-        }
-        let decoded = Self::decode_expectation_minisign(expectation)?;
+        let policy = VerifyPolicy::from_expectation(expectation)?;
+        Self::verify_file_with_policy(path, &policy)
+    }
+
+    /// Validates a file on disk against a fail-closed [`VerifyPolicy`].
+    pub fn verify_file_with_policy(path: &Path, policy: &VerifyPolicy) -> Result<()> {
+        let expectation = policy.to_expectation();
+        let decoded = Self::decode_expectation_minisign(&expectation)?;
         let reader = BufReader::with_capacity(STREAM_BUFFER_BYTES, File::open(path)?);
-        Self::verify_decoded_reader(reader, decoded.as_ref(), expectation)
+        Self::verify_decoded_reader(reader, decoded.as_ref(), &expectation)
     }
 
     /// Validates a buffered byte stream against all configured checksum and signature expectations.
+    ///
+    /// Fails closed with [`Error::InvalidConfig`] when neither a non-empty SHA-512 checksum nor
+    /// a minisign public key is configured.
     pub fn verify_reader<R: BufRead>(reader: R, expectation: &VerifyExpectation) -> Result<()> {
-        if expectation.sha512.is_none() && expectation.pubkey.is_none() {
-            return Ok(());
-        }
-        let decoded = Self::decode_expectation_minisign(expectation)?;
-        Self::verify_decoded_reader(reader, decoded.as_ref(), expectation)
+        let policy = VerifyPolicy::from_expectation(expectation)?;
+        Self::verify_reader_with_policy(reader, &policy)
+    }
+
+    /// Validates a buffered byte stream against a fail-closed [`VerifyPolicy`].
+    pub fn verify_reader_with_policy<R: BufRead>(reader: R, policy: &VerifyPolicy) -> Result<()> {
+        let expectation = policy.to_expectation();
+        let decoded = Self::decode_expectation_minisign(&expectation)?;
+        Self::verify_decoded_reader(reader, decoded.as_ref(), &expectation)
     }
 
     fn verify_decoded_reader<R: BufRead>(

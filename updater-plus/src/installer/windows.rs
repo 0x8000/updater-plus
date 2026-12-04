@@ -67,9 +67,10 @@ impl WindowsInstaller {
         let header = &header[..len];
         let safe_name = Self::sanitize_stem(&context.app_name);
         let safe_version = Self::sanitize_stem(&context.version);
+        Self::sweep_stale_staging_dirs(&std::env::temp_dir(), &safe_name);
 
         let temp_dir = tempfile::Builder::new()
-            .prefix(&format!("{safe_name}-{safe_version}-updater-"))
+            .prefix(&format!("{safe_name}-updater-{safe_version}-"))
             .tempdir()?;
 
         if infer::archive::is_zip(header) {
@@ -127,16 +128,7 @@ impl WindowsInstaller {
         is_msi: bool,
         context: &InstallContext,
     ) -> Result<(OsString, OsString)> {
-        let mode = context
-            .windows
-            .as_ref()
-            .map(|w| w.install_mode.clone())
-            .unwrap_or_default();
-        let extra = context
-            .windows
-            .as_ref()
-            .map(|w| w.installer_args.as_slice())
-            .unwrap_or(&[]);
+        let windows = context.windows.cloned().unwrap_or_default();
 
         if is_msi {
             let system_root = std::env::var("SystemRoot")
@@ -148,7 +140,7 @@ impl WindowsInstaller {
             )
             .map_err(|err| Error::Install(err.to_string()))?;
             let mut args = vec![format!("/i \"{}\"", installer_path.display())];
-            match mode {
+            match windows.install_mode {
                 WindowsInstallMode::Passive => args.push("/passive".into()),
                 WindowsInstallMode::Quiet => args.push("/quiet".into()),
                 WindowsInstallMode::BasicUi => args.push("/qb".into()),
@@ -156,25 +148,69 @@ impl WindowsInstaller {
             if context.restart_after_install {
                 args.push("LAUNCHAPPONEXIT=1".into());
             }
-            args.extend(extra.iter().cloned());
+            args.extend(windows.installer_args.iter().cloned());
             return Ok((OsString::from(msiexec), OsString::from(args.join(" "))));
         }
 
-        let mut args = Vec::new();
-        match mode {
-            WindowsInstallMode::Passive => args.push("/P".into()),
-            WindowsInstallMode::Quiet => args.push("/S".into()),
-            WindowsInstallMode::BasicUi => {}
-        }
-        args.push("/UPDATE".into());
-        if context.restart_after_install {
-            args.push("/R".into());
-        }
-        args.extend(extra.iter().cloned());
+        let args = windows.build_exe_args(context.restart_after_install);
         Ok((
             installer_path.as_os_str().to_os_string(),
             OsString::from(args.join(" ")),
         ))
+    }
+
+    pub(crate) fn sweep_stale_staging_dirs(temp_root: &Path, safe_name: &str) {
+        let Ok(entries) = std::fs::read_dir(temp_root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // Skip symlinks and NTFS junctions when sweeping a shared temp directory.
+            if !file_type.is_dir() || file_type.is_symlink() {
+                continue;
+            }
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if Self::is_stale_staging_dir_name(name_str, safe_name) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    pub(crate) fn is_stale_staging_dir_name(name: &str, safe_name: &str) -> bool {
+        // Current format: `<safe_name>-updater-<safe_version>-<random>`.
+        if let Some(rest) = name
+            .strip_prefix(safe_name)
+            .and_then(|s| s.strip_prefix("-updater-"))
+        {
+            return rest
+                .rsplit_once('-')
+                .is_some_and(|(version, suffix)| !version.is_empty() && !suffix.is_empty());
+        }
+
+        // Legacy v0.5.1 format: `<safe_name>-<safe_version>-updater-<random>`.
+        // Require `version_part` to start with a version digit (or `v<digit>`) so hyphenated
+        // sibling app names such as `<safe_name>-Helper-0.1.0-updater-xxx` are never matched.
+        let Some(rest) = name
+            .strip_prefix(safe_name)
+            .and_then(|s| s.strip_prefix('-'))
+        else {
+            return false;
+        };
+        let Some((version_part, suffix)) = rest.rsplit_once("-updater-") else {
+            return false;
+        };
+        let mut chars = version_part.chars();
+        let looks_like_version = match chars.next() {
+            Some(ch) if ch.is_ascii_digit() => true,
+            Some('v' | 'V') => chars.next().is_some_and(|ch| ch.is_ascii_digit()),
+            _ => false,
+        };
+        looks_like_version && !suffix.is_empty()
     }
 
     fn sanitize_stem(raw: &str) -> String {

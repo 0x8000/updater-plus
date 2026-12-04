@@ -1,4 +1,4 @@
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "native-installer", target_os = "macos"))]
 use std::path::Path;
 
 use lazy_regex::{regex_captures, regex_is_match};
@@ -57,8 +57,11 @@ impl MacosCodeSignVerifier {
         Ok(MacosSigningRequirement::Designated(requirement.to_string()))
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn verify_bundle_update(current_app: &Path, new_app: &Path) -> Result<()> {
+    #[cfg(all(feature = "native-installer", target_os = "macos"))]
+    pub(crate) fn verify_bundle_update(
+        current_app: &Path,
+        new_app: &Path,
+    ) -> Result<MacosSigningRequirement> {
         use std::process::Command;
 
         const CODESIGN_BIN: &str = "/usr/bin/codesign";
@@ -79,7 +82,7 @@ impl MacosCodeSignVerifier {
                 app = %current_app.display(),
                 "current macOS app bundle is unsigned; skipping codesign verification"
             );
-            return Ok(());
+            return Ok(requirement);
         }
 
         // Pass 1: recursively verify all nested frameworks, helpers, and CodeResources seals.
@@ -98,19 +101,19 @@ impl MacosCodeSignVerifier {
             )));
         }
 
-        match requirement {
-            MacosSigningRequirement::Unsigned => Ok(()),
+        match &requirement {
+            MacosSigningRequirement::Unsigned => Ok(requirement),
             MacosSigningRequirement::AdHoc => {
                 tracing::warn!(
                     app = %current_app.display(),
                     "current macOS app bundle is ad-hoc signed; skipping designated requirement match"
                 );
-                Ok(())
+                Ok(requirement)
             }
             MacosSigningRequirement::Designated(designated) => {
                 // Pass 2 (without --deep): verify top-level bundle satisfies current app's Designated Requirement.
                 let req_check = Command::new(CODESIGN_BIN)
-                    .args(["--verify", "--strict", "-R", &designated])
+                    .args(["--verify", "--strict", "-R", designated])
                     .arg(new_app)
                     .output()
                     .map_err(|error| {
@@ -125,7 +128,7 @@ impl MacosCodeSignVerifier {
                         stderr.trim()
                     )));
                 }
-                Ok(())
+                Ok(requirement)
             }
         }
     }

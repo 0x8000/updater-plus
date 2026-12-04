@@ -23,7 +23,9 @@ use crate::Error;
 
 mod authenticode;
 mod codesign;
+mod linux;
 mod platform;
+mod windows;
 
 #[cfg(all(feature = "native-installer", target_os = "linux"))]
 fn sorted_dir_entries(dir: &Path) -> Vec<String> {

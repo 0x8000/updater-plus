@@ -6,9 +6,16 @@ use std::process::Command;
 use flate2::read::MultiGzDecoder;
 
 use super::InstallContext;
-use super::codesign::MacosCodeSignVerifier;
+use super::codesign::{MacosCodeSignVerifier, MacosSigningRequirement};
 use crate::{Error, Result};
 
+/// macOS `.app` bundle installer supporting direct replacement and AppleScript elevation.
+///
+/// Note: In-place `.app` replacement and elevated AppleScript swaps are incompatible with the
+/// macOS App Sandbox (including Mac App Store builds and sandboxed Developer ID apps). Sandboxed
+/// macOS applications should rely on the App Store or inject a custom [`super::UpdateInstaller`]
+/// (such as a Sparkle/XPC updater). Non-sandboxed apps should relaunch promptly after installation
+/// completes because the previous `.app` bundle is removed once the atomic swap succeeds.
 pub(crate) struct MacosInstaller;
 
 impl MacosInstaller {
@@ -47,7 +54,8 @@ impl MacosInstaller {
             ));
         };
 
-        MacosCodeSignVerifier::verify_bundle_update(&context.extract_path, &extracted_app)?;
+        let signing_requirement =
+            MacosCodeSignVerifier::verify_bundle_update(&context.extract_path, &extracted_app)?;
 
         let tmp_backup = match parent_dir
             .map(|dir| {
@@ -92,12 +100,16 @@ impl MacosInstaller {
                         std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::CrossesDevices
                     ) =>
                 {
-                    Self::elevate_replace(&extracted_app, &context.extract_path)?;
+                    Self::elevate_replace(
+                        &extracted_app,
+                        &context.extract_path,
+                        &signing_requirement,
+                    )?;
                 }
                 Err(error) => return Err(error.into()),
             }
         } else {
-            Self::elevate_replace(&extracted_app, &context.extract_path)?;
+            Self::elevate_replace(&extracted_app, &context.extract_path, &signing_requirement)?;
         }
 
         let _ = Command::new("/usr/bin/touch")
@@ -169,23 +181,76 @@ impl MacosInstaller {
         ))
     }
 
-    fn elevate_replace(new_app: &Path, target_app: &Path) -> Result<()> {
-        fn shell_quote(path: &Path) -> String {
-            let escaped = path.to_string_lossy().replace('\'', "'\\''");
+    pub(crate) fn build_elevated_replace_script(
+        new_app: &Path,
+        target_app: &Path,
+        requirement: &MacosSigningRequirement,
+    ) -> String {
+        fn shell_quote_str(raw: &str) -> String {
+            let escaped = raw.replace('\'', "'\\''");
             format!("'{escaped}'")
         }
 
+        fn shell_quote(path: &Path) -> String {
+            shell_quote_str(&path.to_string_lossy())
+        }
+
+        let stage_parent = target_app
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/private/tmp"));
+        let stage_template = stage_parent.join(".updater-plus-stage.XXXXXX");
+
+        let mut steps = vec![
+            "umask 077".to_string(),
+            format!(
+                "stage=$(/usr/bin/mktemp -d {})",
+                shell_quote(&stage_template)
+            ),
+            "/bin/chmod 700 \"$stage\"".to_string(),
+            "trap '/bin/rm -rf \"$stage\"' EXIT".to_string(),
+            "staged=\"$stage/new.app\"".to_string(),
+            "backup=\"$stage/backup.app\"".to_string(),
+            format!("/usr/bin/ditto {} \"$staged\"", shell_quote(new_app)),
+        ];
+
+        // Re-verify codesign inside the root-owned 0700 staging directory to close any TOCTOU
+        // tampering window while the administrator prompt was awaiting user input.
+        match requirement {
+            MacosSigningRequirement::Unsigned => {}
+            MacosSigningRequirement::AdHoc => {
+                steps.push("/usr/bin/codesign --verify --deep --strict \"$staged\"".to_string());
+            }
+            MacosSigningRequirement::Designated(designated) => {
+                steps.push("/usr/bin/codesign --verify --deep --strict \"$staged\"".to_string());
+                steps.push(format!(
+                    "/usr/bin/codesign --verify --strict -R {} \"$staged\"",
+                    shell_quote_str(designated)
+                ));
+            }
+        }
+
+        let dst = shell_quote(target_app);
+        steps.push(format!("owner=$(/usr/bin/stat -f '%u:%g' {dst})"));
+        steps.push("/usr/sbin/chown -Rh \"$owner\" \"$staged\"".to_string());
+        steps.push(format!("/bin/mv -f {dst} \"$backup\""));
+        steps.push(format!(
+            "if ! /bin/mv -f \"$staged\" {dst}; then if ! /bin/mv -f \"$backup\" {dst}; then trap - EXIT; fi; exit 1; fi"
+        ));
+
+        steps.join(" && ")
+    }
+
+    fn elevate_replace(
+        new_app: &Path,
+        target_app: &Path,
+        requirement: &MacosSigningRequirement,
+    ) -> Result<()> {
         fn escape_applescript_string(shell_cmd: &str) -> String {
             shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
         }
 
-        let backup_app = target_app.with_extension("app.updater-backup");
-        let shell_cmd = format!(
-            "rm -rf {bak} && mv -f {dst} {bak} && (/usr/bin/ditto {src} {dst} && rm -rf {bak} || (rm -rf {dst}; mv -f {bak} {dst}; exit 1))",
-            dst = shell_quote(target_app),
-            src = shell_quote(new_app),
-            bak = shell_quote(&backup_app),
-        );
+        let shell_cmd = Self::build_elevated_replace_script(new_app, target_app, requirement);
         let script_src = format!(
             "do shell script \"{}\" with administrator privileges",
             escape_applescript_string(&shell_cmd)

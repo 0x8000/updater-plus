@@ -21,6 +21,19 @@ pub enum WindowsInstallMode {
     BasicUi,
 }
 
+/// Windows `.exe` installer CLI switch convention.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WindowsInstallerFlavor {
+    /// Tauri NSIS convention (`/P` or `/S`, `/UPDATE`, optional `/R`, followed by `installer_args`).
+    #[default]
+    Nsis,
+    /// Inno Setup convention (`/SILENT` or `/VERYSILENT` + `/SUPPRESSMSGBOXES`, `/NORESTART`, followed by `installer_args`).
+    InnoSetup,
+    /// Forward only `installer_args` verbatim without injecting any built-in installer switches.
+    Custom,
+}
+
 /// Windows-specific installer configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,9 +41,12 @@ pub struct WindowsConfig {
     /// Installer UI mode.
     #[serde(default)]
     pub install_mode: WindowsInstallMode,
-    /// Additional arguments forwarded to the installer.
+    /// Additional arguments forwarded to the installer (or exact arguments when `installer_flavor` is `Custom`).
     #[serde(default)]
     pub installer_args: Vec<String>,
+    /// CLI switch convention used for `.exe` installers (defaults to Tauri NSIS).
+    #[serde(default)]
+    pub installer_flavor: WindowsInstallerFlavor,
     /// Expected Windows Authenticode certificate subject DN(s) (e.g. `"CN=Acme, O=Acme, C=US"`).
     /// When non-empty, installers are verified via `Get-AuthenticodeSignature` before launch.
     #[serde(default, deserialize_with = "deserialize_string_or_vec")]
@@ -38,6 +54,42 @@ pub struct WindowsConfig {
     /// Accept Windows security catalog signatures in addition to embedded Authenticode signatures.
     #[serde(default)]
     pub allow_catalog_signature: bool,
+}
+
+impl WindowsConfig {
+    /// Builds CLI arguments for launching a Windows `.exe` installer according to `installer_flavor`
+    /// and `install_mode`.
+    pub fn build_exe_args(&self, restart_after_install: bool) -> Vec<String> {
+        let mut args = Vec::new();
+        match self.installer_flavor {
+            WindowsInstallerFlavor::Nsis => {
+                match self.install_mode {
+                    WindowsInstallMode::Passive => args.push("/P".into()),
+                    WindowsInstallMode::Quiet => args.push("/S".into()),
+                    WindowsInstallMode::BasicUi => {}
+                }
+                args.push("/UPDATE".into());
+                if restart_after_install {
+                    args.push("/R".into());
+                }
+            }
+            WindowsInstallerFlavor::InnoSetup => match self.install_mode {
+                WindowsInstallMode::Passive => {
+                    args.push("/SILENT".into());
+                    args.push("/NORESTART".into());
+                }
+                WindowsInstallMode::Quiet => {
+                    args.push("/VERYSILENT".into());
+                    args.push("/SUPPRESSMSGBOXES".into());
+                    args.push("/NORESTART".into());
+                }
+                WindowsInstallMode::BasicUi => {}
+            },
+            WindowsInstallerFlavor::Custom => {}
+        }
+        args.extend(self.installer_args.iter().cloned());
+        args
+    }
 }
 
 /// Plugin configuration read from `tauri.conf.json` under `plugins.updater` and/or `plugins.updater-plus`.

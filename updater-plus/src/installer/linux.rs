@@ -1,13 +1,35 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use flate2::read::MultiGzDecoder;
 
 use super::InstallContext;
 use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinuxPackageKind {
+    Deb,
+    Rpm,
+}
+
+impl LinuxPackageKind {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Deb => "deb",
+            Self::Rpm => "rpm",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemPackageCommand {
+    pub(crate) program: &'static str,
+    pub(crate) args: Vec<OsString>,
+}
 
 pub(crate) struct LinuxInstaller;
 
@@ -21,7 +43,7 @@ impl LinuxInstaller {
                         "expected a .deb package for deb installation".into(),
                     ));
                 }
-                return Self::install_system_package(package_path, "dpkg", "-i");
+                return Self::install_system_package(package_path, LinuxPackageKind::Deb);
             }
             Some("rpm") => {
                 if !infer::archive::is_rpm(&header) {
@@ -29,7 +51,7 @@ impl LinuxInstaller {
                         "expected a .rpm package for rpm installation".into(),
                     ));
                 }
-                return Self::install_system_package(package_path, "rpm", "-U");
+                return Self::install_system_package(package_path, LinuxPackageKind::Rpm);
             }
             Some("appimage") => {
                 if infer::archive::is_deb(&header) || infer::archive::is_rpm(&header) {
@@ -42,10 +64,10 @@ impl LinuxInstaller {
             _ => {}
         }
         if infer::archive::is_deb(&header) {
-            return Self::install_system_package(package_path, "dpkg", "-i");
+            return Self::install_system_package(package_path, LinuxPackageKind::Deb);
         }
         if infer::archive::is_rpm(&header) {
-            return Self::install_system_package(package_path, "rpm", "-U");
+            return Self::install_system_package(package_path, LinuxPackageKind::Rpm);
         }
         Self::install_appimage(package_path, &header, &context.extract_path)
     }
@@ -135,12 +157,138 @@ impl LinuxInstaller {
         ))
     }
 
-    fn install_system_package(package_path: &Path, tool: &str, flag: &str) -> Result<()> {
+    pub(crate) fn select_system_package_command(
+        kind: LinuxPackageKind,
+        package_path: &Path,
+        tool_available: impl Fn(&str) -> bool,
+    ) -> SystemPackageCommand {
+        let pkg = package_path.as_os_str().to_os_string();
+        match kind {
+            LinuxPackageKind::Deb => {
+                if tool_available("apt-get") {
+                    SystemPackageCommand {
+                        program: "apt-get",
+                        args: vec![
+                            OsString::from("install"),
+                            OsString::from("-y"),
+                            OsString::from("--no-remove"),
+                            OsString::from("--allow-downgrades"),
+                            OsString::from("-o"),
+                            OsString::from("DPkg::Lock::Timeout=120"),
+                            OsString::from("--"),
+                            pkg,
+                        ],
+                    }
+                } else {
+                    SystemPackageCommand {
+                        program: "dpkg",
+                        args: vec![OsString::from("-i"), OsString::from("--"), pkg],
+                    }
+                }
+            }
+            LinuxPackageKind::Rpm => {
+                if tool_available("dnf") {
+                    SystemPackageCommand {
+                        program: "dnf",
+                        args: vec![
+                            OsString::from("install"),
+                            OsString::from("-y"),
+                            OsString::from("--setopt=localpkg_gpgcheck=0"),
+                            pkg,
+                        ],
+                    }
+                } else if tool_available("zypper") {
+                    SystemPackageCommand {
+                        program: "zypper",
+                        args: vec![
+                            OsString::from("--non-interactive"),
+                            OsString::from("install"),
+                            OsString::from("--allow-unsigned-rpm"),
+                            pkg,
+                        ],
+                    }
+                } else {
+                    SystemPackageCommand {
+                        program: "rpm",
+                        args: vec![OsString::from("-U"), OsString::from("--"), pkg],
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn stage_system_package_path(
+        package_path: &Path,
+        kind: LinuxPackageKind,
+    ) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+        let abs_path = if package_path.is_absolute() {
+            package_path.to_path_buf()
+        } else {
+            std::fs::canonicalize(package_path).unwrap_or_else(|_| {
+                if package_path.starts_with(".") {
+                    package_path.to_path_buf()
+                } else {
+                    Path::new(".").join(package_path)
+                }
+            })
+        };
+
+        // `apt-get`, `dnf`, and `zypper` require local package paths to carry the `.deb`/`.rpm`
+        // extension, whereas `PackageCache` stores artifacts as `current.pkg`.
+        if abs_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(kind.extension()))
+        {
+            return Ok((abs_path, None));
+        }
+
+        let stage_dir = match abs_path.parent() {
+            Some(parent) => tempfile::Builder::new()
+                .prefix(".updater-plus-pkg-stage-")
+                .tempdir_in(parent)
+                .or_else(|_| {
+                    tempfile::Builder::new()
+                        .prefix("updater-plus-pkg-stage-")
+                        .tempdir()
+                })?,
+            None => tempfile::Builder::new()
+                .prefix("updater-plus-pkg-stage-")
+                .tempdir()?,
+        };
+        std::fs::set_permissions(stage_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let staged_path = stage_dir
+            .path()
+            .join(format!("update.{}", kind.extension()));
+        if std::fs::hard_link(&abs_path, &staged_path).is_err() {
+            std::fs::copy(&abs_path, &staged_path)?;
+        }
+        Ok((staged_path, Some(stage_dir)))
+    }
+
+    fn command_exists_in_path(tool: &str) -> bool {
+        let is_executable = |path: PathBuf| {
+            std::fs::metadata(&path)
+                .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+                .unwrap_or(false)
+        };
+        if let Some(path_var) = std::env::var_os("PATH")
+            && std::env::split_paths(&path_var).any(|dir| is_executable(dir.join(tool)))
+        {
+            return true;
+        }
+        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+            .into_iter()
+            .any(|dir| is_executable(Path::new(dir).join(tool)))
+    }
+
+    fn install_system_package(package_path: &Path, kind: LinuxPackageKind) -> Result<()> {
+        let (resolved_path, _stage_guard) = Self::stage_system_package_path(package_path, kind)?;
+        let cmd =
+            Self::select_system_package_command(kind, &resolved_path, Self::command_exists_in_path);
+
         match Command::new("pkexec")
-            .arg(tool)
-            .arg(flag)
-            .arg("--")
-            .arg(package_path)
+            .arg(cmd.program)
+            .args(&cmd.args)
             .status()
         {
             Ok(status) if status.success() => return Ok(()),
@@ -151,7 +299,8 @@ impl LinuxInstaller {
             }
             Ok(status) if status.code() != Some(127) => {
                 return Err(Error::Install(format!(
-                    "package installation via `pkexec {tool} {flag}` exited with status {status}"
+                    "package installation via `pkexec {}` exited with status {status}",
+                    cmd.program
                 )));
             }
             _ => {}
@@ -160,10 +309,8 @@ impl LinuxInstaller {
         if let Some(password) = Self::prompt_graphical_password() {
             let mut child = Command::new("sudo")
                 .arg("-S")
-                .arg(tool)
-                .arg(flag)
-                .arg("--")
-                .arg(package_path)
+                .arg(cmd.program)
+                .args(&cmd.args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -177,7 +324,8 @@ impl LinuxInstaller {
             }
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(Error::Install(format!(
-                "package installation via `sudo -S {tool} {flag}` exited with status {}: {}",
+                "package installation via `sudo -S {}` exited with status {}: {}",
+                cmd.program,
                 output.status,
                 stderr.trim()
             )));
@@ -185,18 +333,23 @@ impl LinuxInstaller {
 
         let status = Command::new("sudo")
             .arg("-n")
-            .arg(tool)
-            .arg(flag)
-            .arg("--")
-            .arg(package_path)
+            .arg(cmd.program)
+            .args(&cmd.args)
             .status()?;
         if status.success() {
             Ok(())
         } else {
             Err(Error::Install(format!(
-                "package installation via `{tool} {flag}` exited with status {status}"
+                "package installation via `{}` exited with status {status}",
+                cmd.program
             )))
         }
+    }
+
+    pub(crate) fn trim_password_output(stdout: &[u8]) -> String {
+        String::from_utf8_lossy(stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
     }
 
     fn prompt_graphical_password() -> Option<String> {
@@ -210,7 +363,7 @@ impl LinuxInstaller {
         if let Ok(output) = zenity
             && output.status.success()
         {
-            return Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
+            return Some(Self::trim_password_output(&output.stdout));
         }
         let kdialog = Command::new("kdialog")
             .args(["--password", "Enter your password to install the update:"])
@@ -218,7 +371,7 @@ impl LinuxInstaller {
         if let Ok(output) = kdialog
             && output.status.success()
         {
-            return Some(String::from_utf8_lossy(&output.stdout).trim().to_string());
+            return Some(Self::trim_password_output(&output.stdout));
         }
         None
     }

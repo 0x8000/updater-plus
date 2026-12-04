@@ -144,10 +144,48 @@ fn ignores_cache_when_package_size_or_blockmap_is_corrupted() {
     assert!(cache.load_base().is_none());
 
     std::fs::write(dir.path().join("current.pkg"), vec![7u8; 40_000]).expect("restore pkg");
+    assert!(
+        cache.load_base().is_some(),
+        "restored package must make cache valid before corrupting blockmap"
+    );
     std::fs::write(dir.path().join("current.blockmap"), b"not-valid-blockmap")
         .expect("corrupt map");
     assert!(cache.load_base().is_none());
 
     std::fs::write(dir.path().join("state.json"), b"{invalid json").expect("corrupt state");
     assert!(cache.state().is_none());
+}
+
+#[test]
+fn clears_cached_artifacts_and_falls_back_to_running_base() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fallback_pkg = dir.path().join("base.apk");
+    let fallback_payload = vec![0x33u8; 40_000];
+    std::fs::write(&fallback_pkg, &fallback_payload).expect("write base");
+
+    let cache_dir = dir.path().join("cache");
+    let cache = PackageCache::with_appimage_fallback(cache_dir.clone(), Some(fallback_pkg.clone()));
+    cache
+        .clear()
+        .expect("clearing empty cache must be idempotent");
+
+    let cached_src = dir.path().join("downloaded.apk");
+    std::fs::write(&cached_src, vec![0x44u8; 48_000]).expect("write downloaded");
+    cache
+        .seed_from_file(&cached_src, "1.2.0")
+        .expect("seed cache");
+    assert!(cache_dir.join("current.pkg").is_file());
+    assert!(cache_dir.join("current.blockmap").is_file());
+    assert!(cache_dir.join("state.json").is_file());
+
+    cache.clear().expect("clear cached package");
+    assert!(!cache_dir.join("current.pkg").exists());
+    assert!(!cache_dir.join("current.blockmap").exists());
+    assert!(!cache_dir.join("state.json").exists());
+    assert!(cache.state().is_none());
+
+    let base = cache
+        .load_base()
+        .expect("must fall back to running base after clear");
+    assert_eq!(base.package_path, fallback_pkg);
 }

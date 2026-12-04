@@ -245,8 +245,10 @@ pub struct TransferStats {
 /// Implemented by built-in HTTP providers (`StaticHttpProvider`, `GitHubProvider`, `S3Provider`)
 /// as well as arbitrary custom transports (gRPC, MQTT request/response, VCS, LAN sync, etc.).
 ///
-/// Transport-level retries, backoff, circuit breakers, and connection pooling belong inside the
-/// provider or its middleware rather than in the update engine.
+/// Broad transport policies (manifest/full retries, circuit breakers, and connection pooling)
+/// belong inside the provider or its middleware; the differential range loop performs bounded
+/// per-range retries on retryable [`crate::TransportErrorKind`] failures to avoid discarding
+/// partial [`crate::DiffSession`] progress on transient network glitches.
 pub trait UpdateProvider: Send + Sync + fmt::Debug {
     /// Discovers the latest release for the host described in `ctx`.
     fn resolve_release<'a>(

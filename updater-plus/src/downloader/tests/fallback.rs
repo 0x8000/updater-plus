@@ -77,7 +77,23 @@ async fn falls_back_to_full_when_server_ignores_range_headers() {
         .await
         .expect("Accept-Ranges: none fast fallback");
     assert_eq!(res2.summary.mode, DownloadMode::Full);
+    assert!(
+        res2.summary
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("200 OK")),
+        "unexpected fallback reason: {:?}",
+        res2.summary.fallback_reason
+    );
     assert_eq!(none_state.requests.load(Ordering::SeqCst), 1);
+    {
+        let seen = none_state.received_ranges.lock().expect("lock");
+        assert_eq!(seen.len(), 1);
+        assert!(
+            seen[0].as_deref().is_some_and(|h| h.contains(',')),
+            "expected multi-range probe reused directly on Accept-Ranges: none: {seen:?}"
+        );
+    }
     assert_eq!(std::fs::read(&res2.path).expect("read"), v2);
 }
 

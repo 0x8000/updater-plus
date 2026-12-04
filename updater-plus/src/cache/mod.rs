@@ -152,6 +152,19 @@ impl PackageCache {
         serde_json::from_slice(&raw).ok()
     }
 
+    /// Removes the cached base package, blockmap, and state metadata files if present.
+    pub fn clear(&self) -> Result<()> {
+        for filename in [PACKAGE_FILENAME, BLOCKMAP_FILENAME, STATE_FILENAME] {
+            let path = self.directory.join(filename);
+            if let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
     fn load_cached(&self) -> Option<LocalBasePackage> {
         let package_path = self.directory.join(PACKAGE_FILENAME);
         let blockmap_path = self.directory.join(BLOCKMAP_FILENAME);

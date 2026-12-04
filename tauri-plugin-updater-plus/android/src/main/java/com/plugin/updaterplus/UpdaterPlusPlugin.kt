@@ -1,12 +1,13 @@
 package com.plugin.updaterplus
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.result.ActivityResult
-import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -16,6 +17,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @InvokeArg
 class InstallApkArgs {
@@ -24,8 +26,8 @@ class InstallApkArgs {
 
 @TauriPlugin
 class UpdaterPlusPlugin(private val activity: Activity) : Plugin(activity) {
-    private val stagingExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "updater-plus-stage-apk").apply { isDaemon = true }
+    private val installExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "updater-plus-install-apk").apply { isDaemon = true }
     }
 
     @Volatile
@@ -47,102 +49,172 @@ class UpdaterPlusPlugin(private val activity: Activity) : Plugin(activity) {
             return
         }
 
-        stagingExecutor.execute {
-            try {
-                val source = File(args.path)
-                if (!source.isFile || !source.canRead()) {
-                    activity.runOnUiThread {
-                        invoke.reject("APK file not found or unreadable: ${args.path}")
-                    }
-                    return@execute
+        installExecutor.execute {
+            val source = File(args.path)
+            if (!source.isFile || !source.canRead()) {
+                activity.runOnUiThread {
+                    invoke.reject("APK file not found or unreadable: ${args.path}")
                 }
+                return@execute
+            }
 
-                val stagedApk = stageApkForFileProvider(source)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                !activity.packageManager.canRequestPackageInstalls()
+            ) {
+                pendingApkFile = source
                 activity.runOnUiThread {
                     try {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                            !activity.packageManager.canRequestPackageInstalls()
-                        ) {
-                            pendingApkFile = stagedApk
-                            val intent = Intent(
-                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                                Uri.parse("package:${activity.packageName}"),
-                            )
-                            startActivityForResult(invoke, intent, "onUnknownSourcesResult")
-                            return@runOnUiThread
-                        }
-
-                        launchApkInstall(stagedApk)
-                        invoke.resolve(JSObject())
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:${activity.packageName}"),
+                        )
+                        startActivityForResult(invoke, intent, "onUnknownSourcesResult")
                     } catch (error: Exception) {
-                        invoke.reject("Failed to launch Android APK installer: ${error.message}")
+                        pendingApkFile = null
+                        invoke.reject("Failed to open unknown app sources settings: ${error.message}")
                     }
                 }
-            } catch (error: Exception) {
-                activity.runOnUiThread {
-                    invoke.reject("Failed to stage Android APK: ${error.message}")
-                }
+                return@execute
             }
+
+            commitApkSession(source, invoke)
         }
     }
 
     @ActivityCallback
     fun onUnknownSourcesResult(invoke: Invoke, result: ActivityResult) {
         val _ignored = result
-        val stagedApk = pendingApkFile
+        val apkFile = pendingApkFile
         pendingApkFile = null
-        if (stagedApk == null || !stagedApk.isFile) {
-            invoke.reject("Pending APK update file is no longer available")
-            return
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
             invoke.reject("Permission to install unknown apps was not granted")
             return
         }
-        try {
-            launchApkInstall(stagedApk)
-            invoke.resolve(JSObject())
-        } catch (error: Exception) {
-            invoke.reject("Failed to launch Android APK installer: ${error.message}")
+        if (apkFile == null) {
+            invoke.reject("Pending APK update file is no longer available")
+            return
+        }
+
+        installExecutor.execute {
+            if (!apkFile.isFile || !apkFile.canRead()) {
+                activity.runOnUiThread {
+                    invoke.reject("Pending APK update file is no longer available")
+                }
+                return@execute
+            }
+            commitApkSession(apkFile, invoke)
         }
     }
 
-    private fun stageApkForFileProvider(source: File): File {
-        val cacheDir = File(activity.cacheDir, "updater-plus")
-        if (!cacheDir.exists() && !cacheDir.mkdirs()) {
-            throw IllegalStateException("Failed to create cache directory: ${cacheDir.absolutePath}")
-        }
-        val target = File(cacheDir, "pending-update.apk")
-        if (source.canonicalFile == target.canonicalFile) {
-            return target
-        }
-        val temp = File.createTempFile("pending-update-", ".apk.tmp", cacheDir)
+    private fun commitApkSession(source: File, invoke: Invoke) {
+        val appContext = activity.applicationContext
+        val packageInstaller = appContext.packageManager.packageInstaller
+        val settled = AtomicBoolean(false)
+        var sessionId = -1
+        var session: PackageInstaller.Session? = null
+
         try {
-            source.copyTo(temp, overwrite = true)
-            if (target.exists() && !target.delete()) {
-                throw IllegalStateException("Failed to replace previous staged APK")
+            val apkSize = source.length()
+            if (apkSize <= 0L) {
+                throw IllegalStateException("APK file is empty: ${source.absolutePath}")
             }
-            if (!temp.renameTo(target)) {
-                temp.copyTo(target, overwrite = true)
-                temp.delete()
+
+            val params = PackageInstaller.SessionParams(
+                PackageInstaller.SessionParams.MODE_FULL_INSTALL,
+            ).apply {
+                setSize(apkSize)
+                setAppPackageName(appContext.packageName)
             }
-            return target
+
+            sessionId = packageInstaller.createSession(params)
+            session = packageInstaller.openSession(sessionId)
+            streamApkToSession(session, source, apkSize)
+
+            val callbackIntent = Intent(appContext, UpdaterPlusInstallReceiver::class.java).apply {
+                action = "${appContext.packageName}.updaterplus.INSTALL_COMMIT"
+                putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId)
+            }
+            val pendingFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(
+                appContext,
+                sessionId,
+                callbackIntent,
+                pendingFlags,
+            )
+
+            UpdaterPlusInstallReceiver.registerCallback(sessionId) { status, errorMessage ->
+                if (!settled.compareAndSet(false, true)) {
+                    return@registerCallback
+                }
+                activity.runOnUiThread {
+                    when (status) {
+                        PackageInstaller.STATUS_PENDING_USER_ACTION,
+                        PackageInstaller.STATUS_SUCCESS,
+                        -> invoke.resolve(JSObject())
+
+                        else -> invoke.reject(
+                            errorMessage
+                                ?: "Failed to launch Android APK installer (status $status)",
+                        )
+                    }
+                }
+            }
+
+            session.commit(pendingIntent.intentSender)
+            runCatching { session.close() }
+            session = null
         } catch (error: Exception) {
-            temp.delete()
-            throw error
+            if (sessionId != -1) {
+                UpdaterPlusInstallReceiver.removeCallback(sessionId)
+            }
+            if (session != null) {
+                runCatching { session.abandon() }
+                runCatching { session.close() }
+            } else if (sessionId != -1) {
+                runCatching { packageInstaller.abandonSession(sessionId) }
+            }
+            if (settled.compareAndSet(false, true)) {
+                activity.runOnUiThread {
+                    invoke.reject("Failed to commit Android PackageInstaller session: ${error.message}")
+                }
+            }
         }
     }
 
-    private fun launchApkInstall(apkFile: File) {
-        val authority = "${activity.packageName}.updaterplus.fileprovider"
-        val uri = FileProvider.getUriForFile(activity, authority, apkFile)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    private fun streamApkToSession(
+        session: PackageInstaller.Session,
+        source: File,
+        apkSize: Long,
+    ) {
+        var totalWritten = 0L
+        source.inputStream().use { input ->
+            session.openWrite("base.apk", 0L, apkSize).use { output ->
+                val buffer = ByteArray(STREAM_BUFFER_BYTES)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) {
+                        break
+                    }
+                    output.write(buffer, 0, read)
+                    totalWritten += read
+                }
+                if (totalWritten != apkSize) {
+                    throw IllegalStateException(
+                        "APK byte count changed while streaming: expected $apkSize, wrote $totalWritten",
+                    )
+                }
+                session.fsync(output)
+            }
         }
-        activity.startActivity(intent)
+    }
+
+    companion object {
+        private const val STREAM_BUFFER_BYTES = 64 * 1024
     }
 }

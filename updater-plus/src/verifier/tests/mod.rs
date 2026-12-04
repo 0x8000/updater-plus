@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::io::{self, BufRead, Read};
 use std::rc::Rc;
 
-use super::{ArtifactVerifier, VerifyExpectation};
+use super::{ArtifactVerifier, VerifyExpectation, VerifyPolicy};
 use crate::Error;
 
 mod minisign;
@@ -101,7 +101,7 @@ impl BufRead for ChunkedBufReader<'_> {
 }
 
 #[test]
-fn verifies_file_sha512_empty_large_and_noop_expectations() {
+fn verifies_file_sha512_empty_large_and_fails_closed_on_empty_expectations() {
     let file = tempfile::NamedTempFile::new().expect("temp file");
     std::fs::write(file.path(), KNOWN_PAYLOAD).expect("write");
 
@@ -115,6 +115,13 @@ fn verifies_file_sha512_empty_large_and_noop_expectations() {
         },
     )
     .expect("known SHA-512 matches");
+    ArtifactVerifier::verify_file_with_policy(
+        file.path(),
+        &VerifyPolicy::Sha512 {
+            expected: KNOWN_SHA512.into(),
+        },
+    )
+    .expect("policy SHA-512 matches");
 
     let err = ArtifactVerifier::verify_file(
         file.path(),
@@ -162,15 +169,57 @@ fn verifies_file_sha512_empty_large_and_noop_expectations() {
     )
     .expect("multi-buffer file SHA-512 verifies");
 
-    // No-op expectation skips touching both reader and filesystem.
-    let stats = Rc::new(ReadStats::default());
-    ArtifactVerifier::verify_reader(
-        ChunkedBufReader::new(b"ignored", &stats),
-        &VerifyExpectation::default(),
+    // Empty or whitespace-only expectations fail closed without touching reader or filesystem.
+    let missing_dir = tempfile::tempdir().expect("temp dir");
+    let missing_path = missing_dir.path().join("must-not-be-opened.bin");
+    for empty_expectation in [
+        VerifyExpectation::default(),
+        VerifyExpectation {
+            sha512: Some("   ".into()),
+            pubkey: Some("\t\n".into()),
+            ..Default::default()
+        },
+        VerifyExpectation {
+            signature: Some("orphan-signature".into()),
+            ..Default::default()
+        },
+    ] {
+        let stats = Rc::new(ReadStats::default());
+        let reader_err = ArtifactVerifier::verify_reader(
+            ChunkedBufReader::new(b"ignored", &stats),
+            &empty_expectation,
+        )
+        .expect_err("empty expectation must fail closed on verify_reader");
+        assert!(
+            matches!(reader_err, Error::InvalidConfig(_)),
+            "got {reader_err:?}"
+        );
+        assert_eq!(stats.fill_buf_calls.get(), 0);
+        assert_eq!(stats.read_calls.get(), 0);
+
+        let file_err = ArtifactVerifier::verify_file(&missing_path, &empty_expectation)
+            .expect_err("empty expectation must fail closed before opening file");
+        assert!(
+            matches!(file_err, Error::InvalidConfig(_)),
+            "expected InvalidConfig before filesystem I/O, got {file_err:?}"
+        );
+    }
+
+    // Valid SHA-512 paired with pubkey and whitespace-only signature must fail closed on Signature.
+    let blank_sig_err = ArtifactVerifier::verify_file(
+        &missing_path,
+        &VerifyExpectation {
+            sha512: Some(KNOWN_SHA512.into()),
+            pubkey: Some("dGVzdC1wdWJrZXk=".into()),
+            signature: Some("   ".into()),
+            ..Default::default()
+        },
     )
-    .expect("empty expectation succeeds without reading");
-    assert_eq!(stats.fill_buf_calls.get(), 0);
-    assert_eq!(stats.read_calls.get(), 0);
+    .expect_err("blank signature with configured pubkey must fail closed");
+    assert!(
+        matches!(blank_sig_err, Error::Signature(ref msg) if msg.contains("missing signature")),
+        "got {blank_sig_err:?}"
+    );
 }
 
 #[test]

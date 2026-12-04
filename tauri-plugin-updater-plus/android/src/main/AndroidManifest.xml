@@ -3,14 +3,8 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application>
-        <provider
-            android:name="com.plugin.updaterplus.UpdaterPlusFileProvider"
-            android:authorities="${applicationId}.updaterplus.fileprovider"
-            android:exported="false"
-            android:grantUriPermissions="true">
-            <meta-data
-                android:name="android.support.FILE_PROVIDER_PATHS"
-                android:resource="@xml/updater_plus_file_paths" />
-        </provider>
+        <receiver
+            android:name="com.plugin.updaterplus.UpdaterPlusInstallReceiver"
+            android:exported="false" />
     </application>
 </manifest>
