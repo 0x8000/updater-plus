@@ -10,7 +10,7 @@ use super::{
 use crate::Error;
 use crate::verifier::{ArtifactVerifier, VerifyExpectation};
 
-fn is_minisign_verify_failure(err: &Error) -> bool {
+pub(super) fn is_minisign_verify_failure(err: &Error) -> bool {
     matches!(
         err,
         Error::Signature(msg)
@@ -23,15 +23,15 @@ fn is_minisign_verify_failure(err: &Error) -> bool {
     )
 }
 
-const TEST_PUBKEY: &str = "untrusted comment: minisign public key E7620F1842B4E81F\n\
+pub(super) const TEST_PUBKEY: &str = "untrusted comment: minisign public key E7620F1842B4E81F\n\
 RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
 const OTHER_PUBKEY: &str = "untrusted comment: minisign public key: 232648C165D818AB\n\
 RWSrGNhlwUgmI7VPPVyHcyljRanp9uPdy+yNWvffG3hSzYefpMvfT4WR";
-const PREHASHED_TEST_SIG: &str = "untrusted comment: signature from minisign secret key\n\
+pub(super) const PREHASHED_TEST_SIG: &str = "untrusted comment: signature from minisign secret key\n\
 RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
 trusted comment: timestamp:1556193335\tfile:test\n\
 y/rUw2y8/hOUYjZU71eHp/Wo1KZ40fGy2VJEDl34XMJM+TX48Ss/17u3IvIfbVR1FkZZSNCisQbuQY+bHwhEBg==";
-const LEGACY_TEST_SIG: &str = "untrusted comment: signature from minisign secret key\n\
+pub(super) const LEGACY_TEST_SIG: &str = "untrusted comment: signature from minisign secret key\n\
 RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\n\
 trusted comment: timestamp:1555779966\tfile:test\n\
 QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
@@ -48,6 +48,7 @@ fn verifies_prehashed_minisign_and_sha512_in_single_streaming_pass() {
         reader,
         &VerifyExpectation {
             sha512: Some(TEST_PAYLOAD_SHA512.into()),
+            sha256: None,
             pubkey: Some(pubkey_b64.clone()),
             signature: Some(sig_b64.clone()),
             announced_version: "1.0.0".into(),
@@ -65,6 +66,7 @@ fn verifies_prehashed_minisign_and_sha512_in_single_streaming_pass() {
         BufReader::new(b"tampered".as_slice()),
         &VerifyExpectation {
             sha512: Some(TEST_PAYLOAD_SHA512.into()),
+            sha256: None,
             pubkey: Some(pubkey_b64.clone()),
             signature: Some(sig_b64.clone()),
             announced_version: "1.0.0".into(),
@@ -82,6 +84,7 @@ fn verifies_prehashed_minisign_and_sha512_in_single_streaming_pass() {
         BufReader::new(b"tampered".as_slice()),
         &VerifyExpectation {
             sha512: Some(TAMPERED_PAYLOAD_SHA512.into()),
+            sha256: None,
             pubkey: Some(pubkey_b64),
             signature: Some(sig_b64),
             announced_version: "1.0.0".into(),
@@ -105,6 +108,7 @@ fn verifies_file_minisign_and_rejects_tampered_wrong_key_or_unversioned() {
         file.path(),
         &VerifyExpectation {
             sha512: Some(TEST_PAYLOAD_SHA512.into()),
+            sha256: None,
             pubkey: Some(format!("  {pubkey_b64}\n")),
             signature: Some(format!("\t{sig_b64}\r\n")),
             announced_version: "1.0.0".into(),
@@ -166,6 +170,7 @@ fn verifies_legacy_non_prehashed_minisign_via_fallback_and_enforces_checks() {
         ChunkedBufReader::new(b"test", &stats),
         &VerifyExpectation {
             sha512: Some(TEST_PAYLOAD_SHA512.into()),
+            sha256: None,
             pubkey: Some(pubkey_b64.clone()),
             signature: Some(legacy_sig_b64.clone()),
             announced_version: "1.0.0".into(),
@@ -197,6 +202,7 @@ fn verifies_legacy_non_prehashed_minisign_via_fallback_and_enforces_checks() {
             file.path(),
             &VerifyExpectation {
                 sha512: Some("wrong-digest".into()),
+                sha256: None,
                 pubkey: Some(pubkey_b64.clone()),
                 signature: Some(legacy_sig_b64.clone()),
                 announced_version: "1.0.0".into(),
@@ -290,6 +296,7 @@ fn rejects_malformed_minisign_inputs_and_propagates_io_errors() {
             reader,
             &VerifyExpectation {
                 sha512: Some(TEST_PAYLOAD_SHA512.into()),
+                sha256: None,
                 pubkey: Some(valid_pubkey.clone()),
                 signature: Some(sig.clone()),
                 announced_version: "1.0.0".into(),

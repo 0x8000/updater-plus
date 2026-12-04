@@ -333,14 +333,9 @@ fn parse_release_from_manifest(
 ) -> Result<Option<ResolvedRelease>> {
     let manifest = ReleaseManifest::parse(body, source_url)?;
     let platform = manifest.resolve_platform(&ctx.target_candidates)?.clone();
-    if ctx.require_checksum
-        && platform
-            .sha512
-            .as_deref()
-            .is_none_or(|digest| digest.trim().is_empty())
-    {
+    if ctx.require_checksum && !platform.has_checksum() {
         return Err(Error::InvalidManifest(
-            "manifest platform must provide non-empty `sha512` when `pubkey` is not configured"
+            "manifest platform must provide non-empty `sha512` or `sha256` when `pubkey` is not configured"
                 .into(),
         ));
     }
@@ -354,6 +349,7 @@ fn parse_release_from_manifest(
         artifact: ArtifactId::new(artifact_url.as_str()),
         blockmap: Some(ArtifactId::new(blockmap_url.as_str())),
         sha512: platform.sha512,
+        sha256: platform.sha256,
         signature: platform.signature,
         size: platform.size,
         raw_json: manifest.raw_json,

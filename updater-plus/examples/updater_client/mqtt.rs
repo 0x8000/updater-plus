@@ -12,7 +12,7 @@ use updater_plus::{
     DownloadListener, DownloadSession, Error, InstallContext, PackageCache, PlatformInstaller,
     RangeCapability, RangeFetchResult, RangePart, ResolveContext, ResolvedRelease, Result,
     TransferCapabilities, TransferOverrides, TransferStats, TransportError, TransportErrorKind,
-    UpdateInstaller, UpdateProvider, VerifyPolicy,
+    UpdateInstaller, UpdateProvider, VerifyExpectation, VerifyPolicy,
 };
 
 use crate::mqtt_wire::MqttWireClient;
@@ -207,6 +207,10 @@ impl UpdateProvider for MqttPullProvider {
                     .get("sha512")
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
+                sha256: rel
+                    .get("sha256")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
                 signature: rel
                     .get("signature")
                     .and_then(|v| v.as_str())
@@ -292,13 +296,24 @@ pub(crate) async fn execute_mqtt_push(spec: RunSpec, cache: PackageCache) -> Res
     }
     let announce: serde_json::Value = serde_json::from_slice(&announce_raw)?;
     let version = announce["version"].as_str().unwrap_or("0.0.0").to_string();
-    let sha512 = announce["sha512"].as_str().unwrap_or("").to_string();
+    let sha512 = announce
+        .get("sha512")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let sha256 = announce
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
     let bm_bytes = STANDARD
         .decode(announce["blockmap_b64"].as_str().unwrap_or(""))
         .map_err(|e| Error::InvalidBlockMap(e.to_string()))?;
     let remote_blockmap = BlockMap::from_bytes(&bm_bytes)?;
 
-    let policy = VerifyPolicy::Sha512 { expected: sha512 };
+    let policy = VerifyPolicy::from_expectation(&VerifyExpectation {
+        sha512,
+        sha256,
+        ..Default::default()
+    })?;
     let max_gap = spec.config.max_range_gap.unwrap_or(0);
     let (mut session, plan) = DiffSession::open(
         cache.clone(),

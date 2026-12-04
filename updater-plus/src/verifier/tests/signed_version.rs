@@ -63,6 +63,7 @@ fn enforces_signed_version_match_and_rejects_replay_across_prehashed_and_legacy_
             file.path(),
             &VerifyExpectation {
                 sha512: Some(TEST_PAYLOAD_SHA512.into()),
+                sha256: None,
                 pubkey: Some(pubkey.clone()),
                 signature: Some(sig.clone()),
                 announced_version: "v1.2.0".into(),
@@ -75,6 +76,7 @@ fn enforces_signed_version_match_and_rejects_replay_across_prehashed_and_legacy_
             file.path(),
             &VerifyExpectation {
                 sha512: Some(TEST_PAYLOAD_SHA512.into()),
+                sha256: None,
                 pubkey: Some(pubkey),
                 signature: Some(sig),
                 announced_version: "1.3.0".into(),

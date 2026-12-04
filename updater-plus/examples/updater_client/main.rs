@@ -334,6 +334,7 @@ async fn main() {
                     "notes": manifest.notes,
                     "url": platform.url.as_str(),
                     "sha512": platform.sha512,
+                    "sha256": platform.sha256,
                     "size": platform.size,
                     "blockmapSize": platform.blockmap_size,
                 })

@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crown::core::CoreWrite;
 use crown::hash::Hash;
-use crown::hash::sha256::sum256;
+use crown::hash::sha256::{new256, sum256};
 use crown::hash::sha512::new512;
 use flate2::Compression;
 use flate2::read::GzDecoder;
@@ -66,6 +66,8 @@ pub struct BlockMapArtifact {
     pub size: u64,
     /// Base64-encoded SHA-512 digest of the full artifact.
     pub sha512: String,
+    /// Lowercase hex-encoded SHA-256 digest of the full artifact.
+    pub sha256: String,
 }
 
 /// Electron-compatible v2 blockmap describing content-defined chunks of an update artifact.
@@ -78,7 +80,7 @@ pub struct BlockMap {
 }
 
 impl BlockMap {
-    /// Builds a blockmap and full-file SHA-512 digest in a single streaming pass over `reader`.
+    /// Builds a blockmap and full-file SHA-512 / SHA-256 digests in a single streaming pass over `reader`.
     pub fn generate<R: Read>(
         mut reader: R,
         file_name: impl Into<String>,
@@ -87,7 +89,8 @@ impl BlockMap {
         let chunker = FastCdc::new(config)?;
         let mut checksums = Vec::new();
         let mut sizes = Vec::new();
-        let mut file_hasher = new512();
+        let mut sha512_hasher = new512();
+        let mut sha256_hasher = new256();
         let mut total_size = 0u64;
         let buffer_cap = config.max_size.saturating_mul(2);
         let mut buffer = Vec::with_capacity(buffer_cap);
@@ -100,10 +103,14 @@ impl BlockMap {
                 if read_len == 0 {
                     eof = true;
                 } else {
-                    file_hasher
-                        .write_all(&read_scratch[..read_len])
+                    let slice = &read_scratch[..read_len];
+                    sha512_hasher
+                        .write_all(slice)
                         .expect("sha512 write is infallible");
-                    buffer.extend_from_slice(&read_scratch[..read_len]);
+                    sha256_hasher
+                        .write_all(slice)
+                        .expect("sha256 write is infallible");
+                    buffer.extend_from_slice(slice);
                     total_size = total_size.checked_add(read_len as u64).ok_or_else(|| {
                         Error::InvalidBlockMap("artifact size exceeds u64 range".into())
                     })?;
@@ -138,7 +145,8 @@ impl BlockMap {
         Ok(BlockMapArtifact {
             blockmap,
             size: total_size,
-            sha512: STANDARD.encode(file_hasher.sum()),
+            sha512: STANDARD.encode(sha512_hasher.sum()),
+            sha256: encode_hex(&sha256_hasher.sum()),
         })
     }
 
@@ -260,4 +268,14 @@ impl BlockMap {
         let actual = sum256(chunk);
         actual.starts_with(&expected)
     }
+}
+
+pub(crate) fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }

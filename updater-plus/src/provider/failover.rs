@@ -60,14 +60,9 @@ impl UpdateProvider for FailoverProvider {
                 match provider.resolve_release(ctx).await {
                     Ok(None) => return Ok(None),
                     Ok(Some(mut release)) => {
-                        if ctx.require_checksum
-                            && release
-                                .sha512
-                                .as_deref()
-                                .is_none_or(|digest| digest.trim().is_empty())
-                        {
+                        if ctx.require_checksum && !release.has_checksum() {
                             let err = Error::InvalidManifest(
-                                "manifest platform must provide non-empty `sha512` when `pubkey` is not configured".into(),
+                                "manifest platform must provide non-empty `sha512` or `sha256` when `pubkey` is not configured".into(),
                             );
                             tracing::warn!(
                                 provider_index = index,

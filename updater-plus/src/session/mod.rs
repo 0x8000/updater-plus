@@ -52,7 +52,15 @@ pub(crate) fn verify_reconstructed_file(
     expectation: &VerifyExpectation,
 ) -> Result<()> {
     ArtifactVerifier::verify_file(path, expectation)?;
-    if expectation.sha512.is_none() {
+    let has_full_hash = expectation
+        .sha512
+        .as_deref()
+        .is_some_and(|digest| !digest.trim().is_empty())
+        || expectation
+            .sha256
+            .as_deref()
+            .is_some_and(|digest| !digest.trim().is_empty());
+    if !has_full_hash {
         verify_blockmap_chunks(path, blockmap)?;
     }
     Ok(())
@@ -66,12 +74,16 @@ pub(crate) fn commit_verified_temp_file(
     known_blockmap: Option<&BlockMap>,
 ) -> Result<PathBuf> {
     let actual_size = std::fs::metadata(&verified_file)?.len();
-    let (blockmap, sha512) = match known_blockmap {
+    let (blockmap, sha512, sha256) = match known_blockmap {
         Some(map)
             if map.total_size() == actual_size
                 && verify_blockmap_chunks(&verified_file, map).is_ok() =>
         {
-            (map.clone(), verification.sha512.clone())
+            (
+                map.clone(),
+                verification.sha512.clone(),
+                verification.sha256.clone(),
+            )
         }
         other => {
             if other.is_some() {
@@ -81,13 +93,18 @@ pub(crate) fn commit_verified_temp_file(
                 );
             }
             let artifact = BlockMap::generate_from_path(&verified_file, ChunkerConfig::default())?;
-            (artifact.blockmap, Some(artifact.sha512))
+            (
+                artifact.blockmap,
+                Some(artifact.sha512),
+                Some(artifact.sha256),
+            )
         }
     };
     let state = CachedPackageState {
         version: version.to_string(),
         size: actual_size,
         sha512,
+        sha256,
     };
     cache.commit_temp_path(verified_file, &blockmap, &state)
 }

@@ -36,6 +36,8 @@ pub struct Update {
     pub blockmap: Option<ArtifactId>,
     /// Optional base64 SHA-512 checksum.
     pub sha512: Option<String>,
+    /// Optional SHA-256 checksum (64-char hex or base64, with optional `sha256:` prefix).
+    pub sha256: Option<String>,
     /// Optional base64 minisign signature.
     pub signature: Option<String>,
     /// Optional manifest-reported artifact size.
@@ -133,6 +135,7 @@ impl Update {
             expected_size: self.size,
             verification: VerifyExpectation {
                 sha512: self.sha512.clone(),
+                sha256: self.sha256.clone(),
                 signature: self.signature.clone(),
                 pubkey: self.config.pubkey.clone(),
                 announced_version: self.version.clone(),

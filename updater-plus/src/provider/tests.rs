@@ -89,6 +89,7 @@ impl UpdateProvider for NoUpdateProvider {
 struct MemoryProvider {
     version: Version,
     sha512: Option<String>,
+    sha256: Option<String>,
     artifact: Arc<Vec<u8>>,
     blockmap: Bytes,
 }
@@ -154,6 +155,7 @@ impl UpdateProvider for MemoryProvider {
     ) -> BoxFuture<'a, Result<Option<ResolvedRelease>>> {
         let version = self.version.clone();
         let sha512 = self.sha512.clone();
+        let sha256 = self.sha256.clone();
         let size = self.artifact.len() as u64;
         Box::pin(async move {
             Ok(Some(ResolvedRelease {
@@ -163,6 +165,7 @@ impl UpdateProvider for MemoryProvider {
                 artifact: ArtifactId::new("mem://app.pkg"),
                 blockmap: Some(ArtifactId::new("mem://app.pkg.blockmap")),
                 sha512,
+                sha256,
                 signature: None,
                 size: Some(size),
                 raw_json: serde_json::json!({"source": "memory"}),
@@ -235,12 +238,14 @@ async fn failover_provider_handles_nested_routing_validation_short_circuit_and_a
     let whitespace_unverified = Arc::new(MemoryProvider {
         version: Version::new(0, 2, 0),
         sha512: Some("   ".into()),
+        sha256: Some("\t".into()),
         artifact: Arc::new(b"unverified".to_vec()),
         blockmap: Bytes::from_static(b"bad"),
     });
     let healthy = Arc::new(MemoryProvider {
         version: Version::new(0, 2, 0),
         sha512: Some("valid-sha512".into()),
+        sha256: None,
         artifact: Arc::new(b"healthy-payload".to_vec()),
         blockmap: Bytes::from_static(b"good-blockmap"),
     });
@@ -330,5 +335,25 @@ async fn failover_provider_handles_nested_routing_validation_short_circuit_and_a
                 if t.kind == TransportErrorKind::Unavailable && t.message == "last error"
         ),
         "expected Unavailable TransportError('last error'), got {err:?}"
+    );
+
+    // A provider returning only SHA-256 satisfies `require_checksum: true`.
+    let sha256_only = FailoverProvider::new(vec![Arc::new(MemoryProvider {
+        version: Version::new(0, 3, 0),
+        sha512: None,
+        sha256: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into()),
+        artifact: Arc::new(b"abc".to_vec()),
+        blockmap: Bytes::from_static(b"bm"),
+    })])
+    .expect("sha256 provider");
+    let resolved = sha256_only
+        .resolve_release(&default_ctx(true))
+        .await
+        .expect("sha256 satisfies require_checksum")
+        .expect("release");
+    assert_eq!(resolved.sha512, None);
+    assert_eq!(
+        resolved.sha256.as_deref(),
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     );
 }

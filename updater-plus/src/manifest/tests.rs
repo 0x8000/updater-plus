@@ -60,6 +60,7 @@ fn parses_tauri_static_json_with_blockmap_extensions_and_candidate_precedence() 
             .expect("url"),
         signature: None,
         sha512: Some("hash==".into()),
+        sha256: None,
         size: Some(1234),
         blockmap_url: None,
         blockmap_size: None,
@@ -249,4 +250,105 @@ fn rejects_invalid_manifests_and_missing_targets_with_typed_errors() {
         ReleaseManifest::parse("version: 1.0.0\n", &source),
         Err(Error::InvalidManifest(ref msg)) if msg.contains("missing `files[0].url`")
     ));
+}
+
+#[test]
+fn parses_and_roundtrips_sha256_in_tauri_json_and_electron_yaml() {
+    let source = Url::parse("https://updates.example.com/latest.json").expect("url");
+    let sha256_hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let json = format!(
+        r#"{{
+            "version": "1.2.3",
+            "platforms": {{
+                "linux-x86_64": {{
+                    "url": "https://updates.example.com/app.AppImage",
+                    "sha256": "sha256:{sha256_hex}",
+                    "size": 4096
+                }}
+            }}
+        }}"#
+    );
+    let manifest = ReleaseManifest::parse(&json, &source).expect("parse sha256-only json");
+    let platform = manifest
+        .resolve_platform(&["linux-x86_64".into()])
+        .expect("resolve platform");
+    assert_eq!(platform.sha512, None);
+    assert_eq!(
+        platform.sha256.as_deref(),
+        Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+    assert!(platform.has_checksum());
+
+    let roundtrip = manifest.to_tauri_json().expect("serialize");
+    let reparsed = ReleaseManifest::parse(&roundtrip, &source).expect("reparse");
+    assert_eq!(reparsed.platforms, manifest.platforms);
+
+    let single_json = format!(
+        r#"{{"version":"1.2.4","url":"https://updates.example.com/app.bin","sha256":"{sha256_hex}"}}"#
+    );
+    let single = ReleaseManifest::parse(&single_json, &source).expect("parse single sha256");
+    let single_roundtrip = single.to_tauri_json().expect("serialize single");
+    let single_reparsed =
+        ReleaseManifest::parse(&single_roundtrip, &source).expect("reparse single");
+    assert_eq!(
+        single_reparsed
+            .resolve_platform(&["linux-x86_64".into()])
+            .expect("platform")
+            .sha256
+            .as_deref(),
+        Some(sha256_hex)
+    );
+
+    let yaml = format!(
+        "version: 1.3.0\nfiles:\n  - url: app-1.3.0.AppImage\n    sha256: {sha256_hex}\n    size: 4096\n"
+    );
+    let yaml_manifest = ReleaseManifest::parse(&yaml, &source).expect("parse yaml sha256");
+    let yaml_platform = yaml_manifest
+        .resolve_platform(&["linux-x86_64".into()])
+        .expect("yaml platform");
+    assert_eq!(yaml_platform.sha512, None);
+    assert_eq!(yaml_platform.sha256.as_deref(), Some(sha256_hex));
+    assert!(yaml_platform.has_checksum());
+
+    // Electron YAML serialization roundtrips both sha256-only (including `sha256:` prefix) and dual digests.
+    let serialized_yaml = manifest
+        .to_electron_yaml(&["linux-x86_64".into()])
+        .expect("serialize sha256-only yaml");
+    assert!(!serialized_yaml.contains("sha512:"));
+    let reparsed_yaml = ReleaseManifest::parse(&serialized_yaml, &source).expect("reparse yaml");
+    let reparsed_platform = reparsed_yaml
+        .resolve_platform(&["linux-x86_64".into()])
+        .expect("reparsed yaml platform");
+    assert_eq!(reparsed_platform.sha512, None);
+    assert_eq!(
+        reparsed_platform.sha256.as_deref(),
+        Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    );
+
+    // Top-level Electron YAML `sha256:` fallback (without `files:` list).
+    let top_yaml = format!("version: 1.4.0\npath: app-1.4.0.exe\nsha256: {sha256_hex}\n");
+    let top_manifest = ReleaseManifest::parse(&top_yaml, &source).expect("parse top-level sha256");
+    let top_platform = top_manifest
+        .resolve_platform(&["windows-x86_64".into()])
+        .expect("top platform");
+    assert_eq!(top_platform.sha512, None);
+    assert_eq!(top_platform.sha256.as_deref(), Some(sha256_hex));
+
+    // Negative `has_checksum()` checks: absent or whitespace-only digests must return false.
+    let empty_platform = super::ReleasePlatform {
+        url: source.clone(),
+        signature: None,
+        sha512: None,
+        sha256: None,
+        size: None,
+        blockmap_url: None,
+        blockmap_size: None,
+    };
+    assert!(!empty_platform.has_checksum());
+    let whitespace_platform = super::ReleasePlatform {
+        sha512: Some("   ".into()),
+        sha256: Some("\t\n".into()),
+        ..empty_platform
+    };
+    assert!(!whitespace_platform.has_checksum());
 }

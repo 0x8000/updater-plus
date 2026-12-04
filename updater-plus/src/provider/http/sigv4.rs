@@ -206,7 +206,7 @@ impl SigV4Authorizer {
             UNSIGNED_PAYLOAD,
         );
 
-        let canonical_hash = hex_encode(&sum256(canonical_request.as_bytes()));
+        let canonical_hash = crate::blockmap::encode_hex(&sum256(canonical_request.as_bytes()));
         let credential_scope =
             format!("{date_stamp}/{}/{}/aws4_request", self.region, self.service);
         let string_to_sign =
@@ -219,7 +219,8 @@ impl SigV4Authorizer {
         let k_region = hmac_sha256(&k_date, self.region.as_bytes());
         let k_service = hmac_sha256(&k_region, self.service.as_bytes());
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
-        let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+        let signature =
+            crate::blockmap::encode_hex(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
         let auth_value = format!(
             "AWS4-HMAC-SHA256 Credential={}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}",
@@ -282,16 +283,6 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
     mac.write_all(data)
         .expect("hmac-sha256 write is infallible");
     mac.sum()
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 fn host_header_value(url: &Url) -> Result<String> {

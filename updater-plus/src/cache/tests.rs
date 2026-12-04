@@ -33,6 +33,10 @@ fn commits_overwrites_and_preserves_source_when_seeding() {
         state.sha512.as_deref(),
         Some(crate::verifier::ArtifactVerifier::sha512_bytes(&v2_payload).as_str())
     );
+    assert_eq!(
+        state.sha256.as_deref(),
+        Some(crate::verifier::ArtifactVerifier::sha256_bytes(&v2_payload).as_str())
+    );
     let entries: Vec<String> = std::fs::read_dir(dir.path())
         .expect("read dir")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
@@ -70,6 +74,7 @@ fn leaves_previous_cache_intact_when_commit_blockmap_is_invalid() {
         version: "0.2.0".into(),
         size: 48 * 1024,
         sha512: None,
+        sha256: None,
     };
     assert!(matches!(
         cache.commit(&src_v2, &bad_map, &bad_state),
@@ -135,6 +140,7 @@ fn ignores_cache_when_package_size_or_blockmap_is_corrupted() {
         version: "0.1.0".into(),
         size: artifact.size,
         sha512: Some(artifact.sha512),
+        sha256: Some(artifact.sha256),
     };
     cache
         .commit(&src, &artifact.blockmap, &state)
@@ -188,4 +194,21 @@ fn clears_cached_artifacts_and_falls_back_to_running_base() {
         .load_base()
         .expect("must fall back to running base after clear");
     assert_eq!(base.package_path, fallback_pkg);
+}
+
+#[test]
+fn deserializes_legacy_state_json_without_sha256_field() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("state.json"),
+        r#"{"version":"0.4.0","size":1024,"sha512":"legacyHash=="}"#,
+    )
+    .expect("write legacy state");
+
+    let cache = PackageCache::with_appimage_fallback(dir.path().to_path_buf(), None);
+    let state = cache.state().expect("legacy state must parse");
+    assert_eq!(state.version, "0.4.0");
+    assert_eq!(state.size, 1024);
+    assert_eq!(state.sha512.as_deref(), Some("legacyHash=="));
+    assert_eq!(state.sha256, None);
 }

@@ -17,6 +17,7 @@ use crate::listener::{DownloadEvent, DownloadListener, DownloadMode};
 
 mod failover;
 mod installer;
+mod sha256;
 
 #[derive(Clone, Default)]
 pub(super) struct ReleaseServerState {
@@ -115,7 +116,7 @@ impl DownloadListener for RecordingListener {
     }
 }
 
-fn synthetic_bytes(seed: u64, size: usize) -> Vec<u8> {
+pub(super) fn synthetic_bytes(seed: u64, size: usize) -> Vec<u8> {
     let mut state = seed;
     let mut buf = Vec::with_capacity(size);
     for _ in 0..size {

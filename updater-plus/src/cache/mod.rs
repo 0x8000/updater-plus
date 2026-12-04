@@ -22,6 +22,9 @@ pub struct CachedPackageState {
     pub size: u64,
     /// Optional base64-encoded SHA-512 checksum.
     pub sha512: Option<String>,
+    /// Optional SHA-256 checksum (lowercase hex when generated locally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// Resolved local base artifact and its corresponding blockmap.
@@ -138,6 +141,7 @@ impl PackageCache {
             version: version.to_string(),
             size: artifact.size,
             sha512: Some(artifact.sha512),
+            sha256: Some(artifact.sha256),
         };
         let stored_path = self.commit(package_path, &artifact.blockmap, &state)?;
         Ok(LocalBasePackage {

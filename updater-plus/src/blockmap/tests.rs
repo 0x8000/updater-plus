@@ -10,9 +10,12 @@ use crate::chunker::ChunkerConfig;
 // Independent FIPS 180-4 SHA-256 / SHA-512 test vectors (computed outside `crown`).
 const PAYLOAD_SHA512_B64: &str =
     "IfkqAamyK4/Re60IGn0SvbWCnCgO/qVw1+5ZnzVRs13oDcRmuJ0VCrkvxFEG44QhWdBJyMF0I2yXmt2Fo9ssKg==";
+const PAYLOAD_SHA256_HEX: &str = "f7185d24593a290e4784b50a9736927b59d935aea5d112fafcd2c3304a1832ef";
 const EMPTY_SHA512_B64: &str =
     "z4PhNX7vuL3xVChQ1m2AB9Yg5AULVxXcg/SpIdNs6c5H0NE8XYXysP+DGNKHfuwvY7kxvUdBeoGlODJ6+SfaPg==";
+const EMPTY_SHA256_HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const ABC_SHA256_B64: &str = "ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=";
+const ABC_SHA256_HEX: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const ABC_SHA512_B64: &str =
     "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw==";
 const ELECTRON_CHUNK_SHA256: [u8; 32] = [
@@ -61,12 +64,14 @@ fn generates_and_roundtrips_gzipped_and_raw_json_v2_blockmap() {
     assert_eq!(artifact.blockmap.version, "2");
 
     assert_eq!(artifact.sha512, PAYLOAD_SHA512_B64);
+    assert_eq!(artifact.sha256, PAYLOAD_SHA256_HEX);
 
     let known = BlockMap::generate(b"abc".as_slice(), "file", ChunkerConfig::default())
         .expect("generate known vector");
     assert_eq!(known.blockmap.files[0].checksums, vec![ABC_SHA256_B64]);
     assert_eq!(known.blockmap.files[0].sizes, vec![3]);
     assert_eq!(known.sha512, ABC_SHA512_B64);
+    assert_eq!(known.sha256, ABC_SHA256_HEX);
 
     let gzipped = artifact.blockmap.to_gzip_bytes().expect("gzip encode");
     assert!(gzipped.starts_with(&[0x1f, 0x8b]));
@@ -244,6 +249,7 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
         BlockMap::generate(&[][..], "file", ChunkerConfig::default()).expect("empty generate");
     assert_eq!(empty_artifact.size, 0);
     assert_eq!(empty_artifact.sha512, EMPTY_SHA512_B64);
+    assert_eq!(empty_artifact.sha256, EMPTY_SHA256_HEX);
     assert_eq!(empty_artifact.blockmap.total_size(), 0);
     assert_eq!(empty_artifact.blockmap.block_count(), 0);
     assert!(empty_artifact.blockmap.files[0].checksums.is_empty());
