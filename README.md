@@ -134,7 +134,25 @@ Archive format determines how far a small edit cascades through the output bytes
 
 - **Externalize large static assets**: keep frontend bundles, fonts, media, AI models, and rule/data files (such as `geoip.dat`) outside the main executable to avoid bundling large unchanged assets with `rust-embed` or `include_bytes!`.
 - **Distribute stable native libraries separately**: keep large, rarely changing C/C++ dependencies (graphics/WebView runtimes, SQLite, FFmpeg, ONNX Runtime, etc.) as standalone `.dll`, `.so`, or `.dylib` files.
-- **Account for monolithic native binaries**: statically linked native executables (Rust, Go, C++) shift function addresses and relative jump offsets on every recompile, invalidating most chunk hashes inside the binary itself. Separating stable assets and dynamic libraries preserves high reuse across everything outside the recompiled executable.
+- **Account for monolithic native binaries**: statically linked native executables (Rust, Go, C++) shift function addresses and relative jump offsets on every recompile, invalidating chunk hashes inside the binary itself. Separating stable assets and dynamic libraries preserves high reuse outside the recompiled executable, and ELF/LLD layout anchoring (below) recovers substantial reuse inside the monolithic binary too.
+
+### Stabilize Monolithic Rust / ELF Binaries with LLD Layout Anchoring
+
+When a Rust application ships as a single large ELF shared library or executable (such as a Tauri Android `cdylib` `.so`), most of its bytes belong to stable third-party dependencies while most edits land in the top-level app crate. Freezing dependency virtual addresses and linker scan order ahead of the volatile app crate keeps unchanged dependency chunks byte-identical across releases without introducing LTO link-time overhead.
+
+- **Anchor sections in a custom LLD linker script (`-Wl,-T,<script>`)**:
+  - Reserve a small aligned prefix after `.rela.dyn` so stable dependency `.rodata`, `.gcc_except_table`, and `.eh_frame` begin at fixed addresses ahead of `.eh_frame_hdr`.
+  - Anchor the executable `PT_LOAD` (`RX`) segment with `MAX(ALIGN(...), <anchor>)`, placing `.plt`, the Rust allocator shim (`__rust_alloc`, `__rust_dealloc`, `__rust_realloc`, `__rust_alloc_zeroed`, `__rust_no_alloc_shim_is_unstable_v2`), and all dependency `.text` ahead of the app crate's CGUs (`EXCLUDE_FILE(*<app_crate>*-cgu.*)`). Keeping the allocator shim at the front of `.text` prevents allocation calls across every dependency from changing branch targets on each rebuild.
+  - Move the app crate's `.rodata` (including any embedded frontend assets) into a separate read-only `PT_LOAD` segment **after** `.text`, so constant or asset edits never shift code addresses.
+  - Anchor the `RELRO` `PT_LOAD` segment with `.dynamic`, `.got`, and `.got.plt` pinned at the front ahead of `.data.rel.ro`, padded to `CONSTANT(MAXPAGESIZE)` (`-Wl,-z,max-page-size=16384` for Android 15+ 16 KiB page alignment), followed by a dedicated writable `PT_LOAD` for `.data` and `.bss`.
+- **Scan dependency `.rlib`s ahead of app CGUs via a Clang `--ld-path` wrapper**:
+  - `rustc` passes the root crate's `-cgu.*.rcgu.o` objects before dependency `.rlib` archives. Because LLD assigns `.plt` entries, `.got` slots, and `--icf=all` canonical owners in input scan order, letting app CGUs appear first reshuffles dependency jump and GOT offsets even under a fixed linker script.
+  - Wire a small `--ld-path` wrapper in `build.rs` (scoped to release `cdylib` builds via `cargo:rustc-cdylib-link-arg`) that moves the root crate's `-cgu.*.rcgu.o` files behind dependency `.rlib` archives (wrapping `.rlib`s in `--whole-archive` / `--no-whole-archive` together with `--gc-sections`) before invoking NDK `ld.lld`.
+- **Pair with complementary release flags**:
+  - Set `[profile.release.package."*"] codegen-units = 1` so dependency crates emit deterministic single-CGU objects with minimal internal duplication while the app crate keeps fast parallel incremental builds.
+  - On Android (`minSdk >= 23`), add `-Wl,--pack-dyn-relocs=android` and `-Wl,--icf=all`; with dependencies scanned first, ICF folds duplicate generics onto stable dependency sections while shrinking baseline `.so` size.
+
+In practice, on a ~50 MiB Rust/Tauri Android APK (`lib*.so` stored uncompressed), applying this LLD layout and input ordering raised FastCDC reuse on a small app-crate Rust edit from **~17% (~42 MiB download)** to **~62% (~19 MiB download)** with ~0.4 MiB layout padding and unchanged incremental link times.
 
 ### Prepare Local Baselines and Transfer Settings
 
