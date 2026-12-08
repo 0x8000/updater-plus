@@ -65,11 +65,13 @@ impl DiffSession {
         max_range_gap: u64,
     ) -> Result<(Self, DiffPlanInfo)> {
         let expectation = policy.validated_expectation()?;
-        let base = cache.load_base().ok_or_else(|| {
-            Error::DifferentialTransfer(
-                "no local base package available for differential session".into(),
-            )
-        })?;
+        let base = cache
+            .load_base_with_chunker(remote_blockmap.chunker_config())
+            .ok_or_else(|| {
+                Error::DifferentialTransfer(
+                    "no local base package available for differential session".into(),
+                )
+            })?;
         let plan = DownloadPlan::build(
             &base.blockmap,
             &remote_blockmap,

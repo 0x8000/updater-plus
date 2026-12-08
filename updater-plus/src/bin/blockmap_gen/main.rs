@@ -51,6 +51,12 @@ struct ManifestArgs {
     output: PathBuf,
     #[arg(long)]
     blockmap_output: Option<PathBuf>,
+    #[arg(long, default_value_t = 16 * 1024)]
+    min_size: usize,
+    #[arg(long, default_value_t = 64 * 1024)]
+    avg_size: usize,
+    #[arg(long, default_value_t = 256 * 1024)]
+    max_size: usize,
 }
 
 #[derive(Subcommand)]
@@ -140,8 +146,16 @@ impl Cli {
                     notes,
                     output,
                     blockmap_output,
+                    min_size,
+                    avg_size,
+                    max_size,
                 } = *args;
-                let artifact = BlockMap::generate_from_path(&input, ChunkerConfig::default())?;
+                let config = ChunkerConfig {
+                    min_size,
+                    avg_size,
+                    max_size,
+                };
+                let artifact = BlockMap::generate_from_path(&input, config)?;
                 let encoded = artifact.blockmap.to_gzip_bytes()?;
                 let map_path =
                     blockmap_output.unwrap_or_else(|| Self::default_blockmap_path(&input));
@@ -288,100 +302,4 @@ impl Cli {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pack_zip_preserves_app_bundle_root_permissions_and_symlinks() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let app_dir = temp.path().join("MyApp.app");
-        let macos_dir = app_dir.join("Contents/MacOS");
-        let fw_dir = app_dir.join("Contents/Frameworks/Core.framework/Versions/A");
-        std::fs::create_dir_all(&macos_dir).expect("mkdir MacOS");
-        std::fs::create_dir_all(&fw_dir).expect("mkdir Frameworks");
-
-        let bin_path = macos_dir.join("MyApp");
-        std::fs::write(&bin_path, b"#!/bin/sh\necho hi\n").expect("write bin");
-        std::fs::write(fw_dir.join("Core"), b"dylib-bytes").expect("write fw");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{PermissionsExt, symlink};
-            std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
-            symlink(
-                "Versions/A/Core",
-                app_dir.join("Contents/Frameworks/Core.framework/Core"),
-            )
-            .expect("symlink");
-        }
-
-        let out_zip = temp.path().join("MyApp.app.zip");
-        Cli::pack_directory_zip(&app_dir, &out_zip).expect("pack zip");
-
-        let mut archive =
-            zip::ZipArchive::new(File::open(&out_zip).expect("open zip")).expect("zip archive");
-        let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).expect("entry").name().to_string())
-            .collect();
-        assert!(
-            names.iter().all(|n| n.starts_with("MyApp.app/")),
-            "every entry in packed .app zip must keep MyApp.app/ prefix: {names:?}"
-        );
-        assert!(names.contains(&"MyApp.app/Contents/MacOS/MyApp".to_string()));
-
-        #[cfg(unix)]
-        {
-            let bin_entry = archive
-                .by_name("MyApp.app/Contents/MacOS/MyApp")
-                .expect("bin entry");
-            assert_eq!(bin_entry.unix_mode().expect("mode") & 0o777, 0o755);
-            drop(bin_entry);
-
-            let mut link_entry = archive
-                .by_name("MyApp.app/Contents/Frameworks/Core.framework/Core")
-                .expect("symlink entry");
-            assert!(link_entry.is_symlink(), "framework link must stay symlink");
-            let mut link_target = String::new();
-            link_entry.read_to_string(&mut link_target).expect("read");
-            assert_eq!(link_target, "Versions/A/Core");
-        }
-    }
-
-    #[test]
-    fn pack_zip_strips_plain_dir_prefix_is_deterministic_and_errors_on_missing_dir() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let plain_dir = temp.path().join("payload");
-        std::fs::create_dir_all(plain_dir.join("sub")).expect("mkdir");
-        std::fs::write(plain_dir.join("b.txt"), b"beta").expect("write b");
-        std::fs::write(plain_dir.join("sub/a.txt"), b"alpha").expect("write a");
-
-        let zip1 = temp.path().join("one.zip");
-        let zip2 = temp.path().join("two.zip");
-        Cli::pack_directory_zip(&plain_dir, &zip1).expect("pack 1");
-        Cli::pack_directory_zip(&plain_dir, &zip2).expect("pack 2");
-        assert_eq!(
-            std::fs::read(&zip1).expect("read zip 1"),
-            std::fs::read(&zip2).expect("read zip 2")
-        );
-
-        let mut archive =
-            zip::ZipArchive::new(File::open(&zip1).expect("open zip")).expect("zip archive");
-        let names: Vec<String> = (0..archive.len())
-            .map(|i| archive.by_index(i).expect("entry").name().to_string())
-            .collect();
-        assert_eq!(names, vec!["b.txt", "sub/a.txt"]);
-
-        let missing = temp.path().join("does-not-exist");
-        let err_zip = temp.path().join("err.zip");
-        let err = Cli::pack_directory_zip(&missing, &err_zip)
-            .expect_err("missing source directory must fail");
-        assert!(
-            matches!(
-                err,
-                updater_plus::Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound
-            ),
-            "expected NotFound I/O error, got {err:?}"
-        );
-    }
-}
+mod tests;

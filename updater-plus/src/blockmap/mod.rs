@@ -75,6 +75,12 @@ pub struct BlockMapArtifact {
 pub struct BlockMap {
     /// Format version (`"2"`).
     pub version: String,
+    /// Optional FastCDC chunker configuration used to produce this blockmap.
+    ///
+    /// Omitted when generated with [`ChunkerConfig::default`] to keep default
+    /// output wire-identical to standard Electron v2 blockmaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunker: Option<ChunkerConfig>,
     /// Chunked file entries covered by this blockmap.
     pub files: Vec<BlockMapFile>,
 }
@@ -134,6 +140,7 @@ impl BlockMap {
 
         let blockmap = Self {
             version: BLOCKMAP_VERSION.to_string(),
+            chunker: (config != ChunkerConfig::default()).then_some(config),
             files: vec![BlockMapFile {
                 name: file_name.into(),
                 offset: 0,
@@ -204,6 +211,9 @@ impl BlockMap {
                 self.version
             )));
         }
+        if let Some(chunker) = self.chunker {
+            chunker.validate()?;
+        }
         if self.files.is_empty() {
             return Err(Error::InvalidBlockMap(
                 "blockmap contains no file entries".into(),
@@ -238,6 +248,11 @@ impl BlockMap {
             min_next_offset = cursor;
         }
         Ok(())
+    }
+
+    /// Returns the FastCDC chunker configuration recorded in this blockmap, or [`ChunkerConfig::default`].
+    pub fn chunker_config(&self) -> ChunkerConfig {
+        self.chunker.unwrap_or_default()
     }
 
     /// Returns the maximum byte end offset across all mapped files.

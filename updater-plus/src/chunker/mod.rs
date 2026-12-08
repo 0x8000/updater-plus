@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{Error, Result};
 
 #[cfg(test)]
@@ -22,7 +24,8 @@ const fn build_gear_table() -> [u64; 256] {
 }
 
 /// Configuration for FastCDC content-defined chunking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChunkerConfig {
     /// Minimum chunk size in bytes.
     pub min_size: usize,

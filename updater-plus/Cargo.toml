@@ -57,7 +57,7 @@ cli = ["dep:clap"]
 
 [[bin]]
 name = "blockmap-gen"
-path = "src/bin/blockmap-gen.rs"
+path = "src/bin/blockmap_gen/main.rs"
 required-features = ["cli"]
 
 [[example]]
