@@ -11,6 +11,7 @@ use windows_sys::w;
 use super::InstallContext;
 use super::authenticode::{AuthenticodePolicy, WindowsAuthenticodeVerifier};
 use crate::config::WindowsInstallMode;
+use crate::zstd_stream::{MultiFrameZstdDecoder, is_zstd_magic};
 use crate::{Error, Result};
 
 pub(crate) struct WindowsInstaller;
@@ -58,20 +59,28 @@ impl WindowsInstaller {
         Ok(())
     }
 
-    fn prepare_installer(
+    pub(crate) fn prepare_installer(
         package_path: &Path,
         context: &InstallContext,
+    ) -> Result<(tempfile::TempDir, PathBuf, bool)> {
+        Self::prepare_installer_in(package_path, context, &std::env::temp_dir())
+    }
+
+    pub(crate) fn prepare_installer_in(
+        package_path: &Path,
+        context: &InstallContext,
+        temp_root: &Path,
     ) -> Result<(tempfile::TempDir, PathBuf, bool)> {
         let mut header = [0u8; 512];
         let len = File::open(package_path)?.read(&mut header)?;
         let header = &header[..len];
         let safe_name = Self::sanitize_stem(&context.app_name);
         let safe_version = Self::sanitize_stem(&context.version);
-        Self::sweep_stale_staging_dirs(&std::env::temp_dir(), &safe_name);
+        Self::sweep_stale_staging_dirs(temp_root, &safe_name);
 
         let temp_dir = tempfile::Builder::new()
             .prefix(&format!("{safe_name}-updater-{safe_version}-"))
-            .tempdir()?;
+            .tempdir_in(temp_root)?;
 
         if infer::archive::is_zip(header) {
             let mut archive = zip::ZipArchive::new(File::open(package_path)?)?;
@@ -104,6 +113,9 @@ impl WindowsInstaller {
             ));
         }
 
+        if is_zstd_magic(header) {
+            return Self::stage_zstd_installer(package_path, temp_dir, &safe_name, &safe_version);
+        }
         if infer::app::is_exe(header) {
             let dest = temp_dir
                 .path()
@@ -119,7 +131,41 @@ impl WindowsInstaller {
             return Ok((temp_dir, dest, true));
         }
         Err(Error::InvalidPackageFormat(
-            "Windows update package must be .exe, .msi, or .zip".into(),
+            "Windows update package must be .exe, .msi, .zip, or .zst".into(),
+        ))
+    }
+
+    fn stage_zstd_installer(
+        package_path: &Path,
+        temp_dir: tempfile::TempDir,
+        safe_name: &str,
+        safe_version: &str,
+    ) -> Result<(tempfile::TempDir, PathBuf, bool)> {
+        let raw_path = temp_dir.path().join("payload.bin");
+        let mut decoder = MultiFrameZstdDecoder::new(File::open(package_path)?);
+        let mut out = File::create(&raw_path)?;
+        std::io::copy(&mut decoder, &mut out)?;
+        drop(out);
+
+        let mut inner_header = [0u8; 512];
+        let inner_len = File::open(&raw_path)?.read(&mut inner_header)?;
+        let inner_header = &inner_header[..inner_len];
+        if infer::app::is_exe(inner_header) {
+            let dest = temp_dir
+                .path()
+                .join(format!("{safe_name}-{safe_version}-setup.exe"));
+            std::fs::rename(&raw_path, &dest)?;
+            return Ok((temp_dir, dest, false));
+        }
+        if infer::archive::is_msi(inner_header) {
+            let dest = temp_dir
+                .path()
+                .join(format!("{safe_name}-{safe_version}.msi"));
+            std::fs::rename(&raw_path, &dest)?;
+            return Ok((temp_dir, dest, true));
+        }
+        Err(Error::InvalidPackageFormat(
+            "zstd-compressed Windows update package must contain a .exe or .msi installer".into(),
         ))
     }
 

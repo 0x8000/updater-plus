@@ -46,6 +46,7 @@ http = ["engine", "dep:http", "dep:reqwest"]
 native-installer = [
   "dep:infer",
   "dep:osakit",
+  "dep:ruzstd",
   "dep:tar",
   "dep:tempfile",
   "dep:tracing",
@@ -53,7 +54,7 @@ native-installer = [
 ]
 
 ## Builds the `blockmap-gen` CLI binary without async runtime or transport dependencies.
-cli = ["dep:clap", "dep:tar"]
+cli = ["dep:clap", "dep:ruzstd", "dep:tar"]
 
 [[bin]]
 name = "blockmap-gen"
@@ -84,6 +85,7 @@ lazy-regex.workspace = true
 minisign-verify = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true

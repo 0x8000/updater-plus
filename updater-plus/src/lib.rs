@@ -29,6 +29,9 @@ mod session;
 mod updater;
 #[cfg(feature = "engine")]
 mod verifier;
+#[cfg(any(feature = "native-installer", feature = "cli"))]
+#[doc(hidden)]
+pub mod zstd_stream;
 
 pub use blockmap::{BlockMap, BlockMapArtifact, BlockMapFile};
 #[cfg(feature = "engine")]

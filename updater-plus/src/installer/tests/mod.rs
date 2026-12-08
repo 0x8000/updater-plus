@@ -26,6 +26,7 @@ mod codesign;
 mod linux;
 mod platform;
 mod windows;
+mod zstd;
 
 #[cfg(all(feature = "native-installer", target_os = "linux"))]
 fn sorted_dir_entries(dir: &Path) -> Vec<String> {
@@ -65,6 +66,7 @@ fn replaces_appimage_atomically_preserving_custom_executable_mode_and_open_handl
         extract_path: target.clone(),
         bundle_type: None,
         restart_after_install: true,
+        is_downgrade: false,
         windows: None,
     };
     PlatformInstaller::current()
@@ -343,6 +345,7 @@ fn extracts_appimage_from_zip_handles_corrupt_zip_missing_target_and_skips_dirs(
             extract_path: target.clone(),
             bundle_type: Some(bundle.into()),
             restart_after_install: true,
+            is_downgrade: false,
             windows: None,
         };
         let err = LinuxInstaller::install(&zip_path, &mismatch_ctx)
@@ -363,6 +366,7 @@ fn extracts_appimage_from_zip_handles_corrupt_zip_missing_target_and_skips_dirs(
         extract_path: target.clone(),
         bundle_type: Some("appimage".into()),
         restart_after_install: true,
+        is_downgrade: false,
         windows: None,
     };
     let appimage_err = LinuxInstaller::install(&fake_deb, &appimage_ctx)

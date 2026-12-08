@@ -5,6 +5,7 @@ use std::time::Duration;
 
 #[cfg(feature = "http")]
 use http::HeaderMap;
+use semver::Version;
 use url::Url;
 
 use crate::cache::PackageCache;
@@ -152,12 +153,18 @@ impl Update {
 
     /// Installs a previously downloaded and verified package file via the configured [`UpdateInstaller`].
     pub fn install_file(&self, package_path: &Path) -> Result<()> {
+        let is_downgrade = self.config.allow_downgrades
+            && Version::parse(&self.version)
+                .ok()
+                .zip(Version::parse(&self.current_version).ok())
+                .is_some_and(|(target, current)| target < current);
         let context = InstallContext {
             app_name: self.app_name.clone(),
             version: self.version.clone(),
             extract_path: self.extract_path.clone(),
             bundle_type: self.bundle_type.clone(),
             restart_after_install: self.restart_after_install,
+            is_downgrade,
             windows: self.config.windows.clone(),
         };
         self.installer.install(package_path, &context)

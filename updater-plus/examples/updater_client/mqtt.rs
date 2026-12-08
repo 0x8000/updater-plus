@@ -364,6 +364,7 @@ pub(crate) async fn execute_mqtt_push(spec: RunSpec, cache: PackageCache) -> Res
                 extract_path: spec.extract_path,
                 bundle_type: None,
                 restart_after_install: true,
+                is_downgrade: false,
                 windows: spec.config.windows,
             },
         )?;

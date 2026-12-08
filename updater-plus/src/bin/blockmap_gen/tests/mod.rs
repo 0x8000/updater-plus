@@ -5,6 +5,7 @@ use super::*;
 
 mod archive;
 mod deb;
+mod deb_zstd;
 
 #[test]
 fn pack_zip_preserves_app_bundle_root_permissions_and_symlinks() {
