@@ -5,7 +5,7 @@ use flate2::read::{GzDecoder, MultiGzDecoder};
 use flate2::{Compression, GzBuilder};
 use updater_plus::{BlockMap, ChunkerConfig, DownloadPlan, PlanOptions};
 
-use crate::pack::{pack_directory_targz, pack_directory_zip};
+use crate::pack::{pack_directory_targz, pack_directory_zip, pack_directory_zip_with_spool};
 use crate::rsyncable::RsyncableGzipWriter;
 
 pub(super) fn synthetic_binary_blob(len: usize, seed: u32) -> Vec<u8> {
@@ -81,19 +81,22 @@ fn rsyncable_gzip_roundtrips_edge_sizes_and_localizes_mid_stream_insertions() {
         assert_eq!(decoded_multi, sample);
     }
 
-    // Streaming writes of arbitrary odd chunk sizes must match a single write_all byte-for-byte.
+    // Streaming writes across fast-skip and warmup window boundaries must match a single write_all.
     let stream_sample = synthetic_binary_blob(95_000, 55);
     let mut single_w = RsyncableGzipWriter::new(Vec::new(), Compression::default()).expect("new");
     single_w.write_all(&stream_sample).expect("write all");
     let single_gz = single_w.finish().expect("finish single");
     assert_eq!(single_gz[8], 0x00, "non-best compression must set XFL=0");
 
-    let mut chunked_w = RsyncableGzipWriter::new(Vec::new(), Compression::default()).expect("new");
-    for chunk in stream_sample.chunks(137) {
-        chunked_w.write_all(chunk).expect("write chunk");
+    for step in [1usize, 63, 137, 4031, 4032, 4033, 4096] {
+        let mut chunked_w =
+            RsyncableGzipWriter::new(Vec::new(), Compression::default()).expect("new");
+        for chunk in stream_sample.chunks(step) {
+            chunked_w.write_all(chunk).expect("write chunk");
+        }
+        let chunked_gz = chunked_w.finish().expect("finish chunked");
+        assert_eq!(single_gz, chunked_gz, "chunk step {step} diverged");
     }
-    let chunked_gz = chunked_w.finish().expect("finish chunked");
-    assert_eq!(single_gz, chunked_gz);
 
     let v1 = synthetic_binary_blob(500_000, 42);
     let mut v2 = Vec::with_capacity(v1.len() + 128);
@@ -127,7 +130,7 @@ fn rsyncable_gzip_roundtrips_edge_sizes_and_localizes_mid_stream_insertions() {
 }
 
 #[test]
-fn pack_zip_rsyncable_preserves_empty_dirs_and_localizes_edits() {
+fn pack_zip_rsyncable_preserves_empty_dirs_spills_cleanly_and_localizes_edits() {
     let temp = tempfile::tempdir().expect("temp dir");
     let v1_dir = temp.path().join("v1");
     let v2_dir = temp.path().join("v2");
@@ -151,15 +154,16 @@ fn pack_zip_rsyncable_preserves_empty_dirs_and_localizes_edits() {
     }
 
     let z1 = temp.path().join("v1_rsync.zip");
-    let z1_dup = temp.path().join("v1_rsync_dup.zip");
+    let z1_spilled = temp.path().join("v1_rsync_spilled.zip");
     let z2 = temp.path().join("v2_rsync.zip");
     pack_directory_zip(&v1_dir, &z1, true).expect("pack z1");
-    pack_directory_zip(&v1_dir, &z1_dup, true).expect("pack z1 dup");
+    // Force disk spillover (1 KiB threshold on a 450 KiB entry) and verify byte parity.
+    pack_directory_zip_with_spool(&v1_dir, &z1_spilled, true, 1024).expect("pack z1 spilled");
     pack_directory_zip(&v2_dir, &z2, true).expect("pack z2");
     assert_eq!(
         std::fs::read(&z1).expect("read z1"),
-        std::fs::read(&z1_dup).expect("read dup"),
-        "rsyncable zip must be byte-deterministic"
+        std::fs::read(&z1_spilled).expect("read spilled"),
+        "on-disk spooled rsyncable zip must be byte-identical to in-memory spool"
     );
 
     let mut archive = zip::ZipArchive::new(File::open(&z2).expect("open")).expect("zip");

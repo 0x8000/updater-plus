@@ -5,6 +5,8 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 const MIN_WINDOW: usize = 4 * 1024;
 const AVG_WINDOW: usize = 8 * 1024;
 const MAX_WINDOW: usize = 32 * 1024;
+const GEAR_WARMUP_BYTES: usize = 64;
+const FAST_SKIP_LEN: usize = MIN_WINDOW - GEAR_WARMUP_BYTES;
 const MASK_STRICT: u64 = ((1u64 << 14) - 1) << (64 - 14);
 const MASK_RELAXED: u64 = ((1u64 << 12) - 1) << (64 - 12);
 
@@ -125,21 +127,46 @@ impl<W: Write> RsyncableDeflateWriter<W> {
 
 impl<W: Write> Write for RsyncableDeflateWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let total_len = buf.len();
         self.crc.update(buf);
-        self.uncompressed_len = self.uncompressed_len.saturating_add(buf.len() as u64);
-        for &byte in buf {
-            self.pending.push(byte);
-            self.fingerprint = (self.fingerprint << 1).wrapping_add(GEAR_TABLE[byte as usize]);
-            if self.is_cutpoint() {
-                let mut segment = std::mem::take(&mut self.pending);
+        self.uncompressed_len = self.uncompressed_len.saturating_add(total_len as u64);
+
+        let mut rest = buf;
+        while !rest.is_empty() {
+            // A 1-bit left-shifting 64-bit Gear hash only depends on the trailing 64 bytes
+            // modulo 2^64, so bytes prior to `MIN_WINDOW - 64` can be bulk-copied directly.
+            if self.pending.len() < FAST_SKIP_LEN {
+                let skip = (FAST_SKIP_LEN - self.pending.len()).min(rest.len());
+                self.pending.extend_from_slice(&rest[..skip]);
                 self.fingerprint = 0;
-                let res = self.emit_segment(&segment, FlushCompress::Sync);
-                segment.clear();
-                self.pending = segment;
-                res?;
+                rest = &rest[skip..];
+                if rest.is_empty() {
+                    break;
+                }
             }
+
+            let mut cut_at = None;
+            for (idx, &byte) in rest.iter().enumerate() {
+                self.pending.push(byte);
+                self.fingerprint = (self.fingerprint << 1).wrapping_add(GEAR_TABLE[byte as usize]);
+                if self.is_cutpoint() {
+                    cut_at = Some(idx + 1);
+                    break;
+                }
+            }
+
+            let Some(consumed) = cut_at else {
+                break;
+            };
+            rest = &rest[consumed..];
+            let mut segment = std::mem::take(&mut self.pending);
+            self.fingerprint = 0;
+            let res = self.emit_segment(&segment, FlushCompress::Sync);
+            segment.clear();
+            self.pending = segment;
+            res?;
         }
-        Ok(buf.len())
+        Ok(total_len)
     }
 
     fn flush(&mut self) -> io::Result<()> {
