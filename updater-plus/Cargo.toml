@@ -53,7 +53,7 @@ native-installer = [
 ]
 
 ## Builds the `blockmap-gen` CLI binary without async runtime or transport dependencies.
-cli = ["dep:clap"]
+cli = ["dep:clap", "dep:tar"]
 
 [[bin]]
 name = "blockmap-gen"

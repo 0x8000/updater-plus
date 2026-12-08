@@ -1,18 +1,21 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use semver::Version;
 use time::OffsetDateTime;
 use updater_plus::{
-    BlockMap, ChunkerConfig, DownloadPlan, PlanOptions, ReleaseManifest, ReleasePlatform,
-    ReleasePlatforms,
+    BlockMap, ChunkerConfig, DownloadPlan, PlanOperation, PlanOptions, ReleaseManifest,
+    ReleasePlatform, ReleasePlatforms,
 };
 use url::Url;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+
+mod deb;
+mod pack;
+mod rsyncable;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Parser)]
 #[command(
@@ -84,11 +87,34 @@ enum Commands {
         new_blockmap: PathBuf,
         #[arg(long, default_value_t = 0)]
         max_range_gap: u64,
+        /// Include every coalesced missing byte range in the JSON report for diagnostics.
+        #[arg(long)]
+        ranges: bool,
     },
-    /// Pack a directory into a per-entry deflated ZIP friendly to blockmap differential updates.
+    /// Pack a directory into a deterministic per-entry deflated ZIP for blockmap updates.
     PackZip {
         #[arg(short, long)]
         dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Use content-defined rsyncable DEFLATE inside file entries to localize edits.
+        #[arg(long)]
+        rsyncable: bool,
+    },
+    /// Pack a directory into a deterministic `.tar.gz` (rsyncable gzip by default).
+    PackTargz {
+        #[arg(short, long)]
+        dir: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Disable rsyncable flush points and emit a standard solid gzip stream.
+        #[arg(long)]
+        solid: bool,
+    },
+    /// Repack a `.deb` archive with deterministic metadata and rsyncable `data.tar.gz`.
+    RepackDeb {
+        #[arg(short, long)]
+        input: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -135,84 +161,130 @@ impl Cli {
                 );
                 Ok(())
             }
-            Commands::Manifest(args) => {
-                let ManifestArgs {
-                    input,
-                    version,
-                    url,
-                    format,
-                    target,
-                    signature,
-                    notes,
-                    output,
-                    blockmap_output,
-                    min_size,
-                    avg_size,
-                    max_size,
-                } = *args;
-                let config = ChunkerConfig {
-                    min_size,
-                    avg_size,
-                    max_size,
-                };
-                let artifact = BlockMap::generate_from_path(&input, config)?;
-                let encoded = artifact.blockmap.to_gzip_bytes()?;
-                let map_path =
-                    blockmap_output.unwrap_or_else(|| Self::default_blockmap_path(&input));
-                std::fs::write(&map_path, &encoded)?;
-
-                let platform = ReleasePlatform {
-                    url,
-                    signature,
-                    sha512: Some(artifact.sha512),
-                    sha256: Some(artifact.sha256),
-                    size: Some(artifact.size),
-                    blockmap_url: None,
-                    blockmap_size: Some(encoded.len() as u64),
-                };
-                let mut map = HashMap::new();
-                map.insert(target.clone(), platform);
-                let manifest = ReleaseManifest {
-                    version,
-                    notes,
-                    pub_date: Some(OffsetDateTime::now_utc()),
-                    platforms: ReleasePlatforms::Map(map),
-                    raw_json: serde_json::Value::Null,
-                };
-                let content = match format {
-                    ManifestFormat::Tauri => manifest.to_tauri_json()?,
-                    ManifestFormat::Electron => manifest.to_electron_yaml(&[target])?,
-                };
-                std::fs::write(&output, content)?;
-                println!("wrote {} and {}", output.display(), map_path.display());
-                Ok(())
-            }
+            Commands::Manifest(args) => Self::run_manifest(*args),
             Commands::Diff {
                 old_blockmap,
                 new_blockmap,
                 max_range_gap,
+                ranges,
             } => {
-                let old_map = BlockMap::from_bytes(&std::fs::read(&old_blockmap)?)?;
-                let new_map = BlockMap::from_bytes(&std::fs::read(&new_blockmap)?)?;
-                let plan = DownloadPlan::build(&old_map, &new_map, PlanOptions { max_range_gap })?;
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "totalBytes": plan.total_size,
-                        "reusedBytes": plan.reused_bytes,
-                        "downloadBytes": plan.download_bytes,
-                        "rangeCount": plan.range_count(),
-                        "savedPercent": (plan.saved_percent() * 100.0).round() / 100.0,
-                    }))?
-                );
+                let report =
+                    Self::build_diff_report(&old_blockmap, &new_blockmap, max_range_gap, ranges)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
                 Ok(())
             }
-            Commands::PackZip { dir, output } => {
-                Self::pack_directory_zip(&dir, &output)?;
+            Commands::PackZip {
+                dir,
+                output,
+                rsyncable,
+            } => {
+                pack::pack_directory_zip(&dir, &output, rsyncable)?;
                 println!("packed {}", output.display());
                 Ok(())
             }
+            Commands::PackTargz { dir, output, solid } => {
+                pack::pack_directory_targz(&dir, &output, !solid)?;
+                println!("packed {}", output.display());
+                Ok(())
+            }
+            Commands::RepackDeb { input, output } => {
+                deb::repack_deb(&input, &output)?;
+                println!("repacked {}", output.display());
+                Ok(())
+            }
         }
+    }
+
+    fn run_manifest(args: ManifestArgs) -> updater_plus::Result<()> {
+        let ManifestArgs {
+            input,
+            version,
+            url,
+            format,
+            target,
+            signature,
+            notes,
+            output,
+            blockmap_output,
+            min_size,
+            avg_size,
+            max_size,
+        } = args;
+        let config = ChunkerConfig {
+            min_size,
+            avg_size,
+            max_size,
+        };
+        let artifact = BlockMap::generate_from_path(&input, config)?;
+        let encoded = artifact.blockmap.to_gzip_bytes()?;
+        let map_path = blockmap_output.unwrap_or_else(|| Self::default_blockmap_path(&input));
+        std::fs::write(&map_path, &encoded)?;
+
+        let platform = ReleasePlatform {
+            url,
+            signature,
+            sha512: Some(artifact.sha512),
+            sha256: Some(artifact.sha256),
+            size: Some(artifact.size),
+            blockmap_url: None,
+            blockmap_size: Some(encoded.len() as u64),
+        };
+        let mut map = HashMap::new();
+        map.insert(target.clone(), platform);
+        let manifest = ReleaseManifest {
+            version,
+            notes,
+            pub_date: Some(OffsetDateTime::now_utc()),
+            platforms: ReleasePlatforms::Map(map),
+            raw_json: serde_json::Value::Null,
+        };
+        let content = match format {
+            ManifestFormat::Tauri => manifest.to_tauri_json()?,
+            ManifestFormat::Electron => manifest.to_electron_yaml(&[target])?,
+        };
+        std::fs::write(&output, content)?;
+        println!("wrote {} and {}", output.display(), map_path.display());
+        Ok(())
+    }
+
+    fn build_diff_report(
+        old_blockmap: &Path,
+        new_blockmap: &Path,
+        max_range_gap: u64,
+        include_ranges: bool,
+    ) -> updater_plus::Result<serde_json::Value> {
+        let old_map = BlockMap::from_bytes(&std::fs::read(old_blockmap)?)?;
+        let new_map = BlockMap::from_bytes(&std::fs::read(new_blockmap)?)?;
+        let plan = DownloadPlan::build(&old_map, &new_map, PlanOptions { max_range_gap })?;
+        let mut report = serde_json::json!({
+            "totalBytes": plan.total_size,
+            "reusedBytes": plan.reused_bytes,
+            "downloadBytes": plan.download_bytes,
+            "rangeCount": plan.range_count(),
+            "savedPercent": (plan.saved_percent() * 100.0).round() / 100.0,
+        });
+        if include_ranges {
+            let total = plan.total_size.max(1) as f64;
+            let ranges: Vec<serde_json::Value> = plan
+                .operations
+                .iter()
+                .filter_map(|op| match *op {
+                    PlanOperation::Download { offset, length } => {
+                        let end = offset.saturating_add(length.saturating_sub(1));
+                        let pct = ((length as f64 / total) * 10_000.0).round() / 100.0;
+                        Some(serde_json::json!({
+                            "offset": offset,
+                            "end": end,
+                            "length": length,
+                            "percentOfTotal": pct,
+                        }))
+                    }
+                    PlanOperation::Copy { .. } => None,
+                })
+                .collect();
+            report["ranges"] = serde_json::Value::Array(ranges);
+        }
+        Ok(report)
     }
 
     fn default_blockmap_path(input: &Path) -> PathBuf {
@@ -220,86 +292,4 @@ impl Cli {
         name.push(".blockmap");
         PathBuf::from(name)
     }
-
-    fn pack_directory_zip(root: &Path, output: &Path) -> updater_plus::Result<()> {
-        let file = File::create(output)?;
-        let mut writer = ZipWriter::new(file);
-        let prefix_base = if root
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            root.parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-        } else {
-            root
-        };
-        let mut paths = Vec::new();
-        Self::collect_sorted_entries(prefix_base, root, &mut paths)?;
-        paths.sort();
-
-        let base_options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Deflated)
-            .last_modified_time(zip::DateTime::default());
-        let mut scratch = vec![0u8; 256 * 1024];
-
-        for (rel, full) in paths {
-            let name = rel.to_string_lossy().replace('\\', "/");
-            let meta = std::fs::symlink_metadata(&full)?;
-            #[cfg(unix)]
-            let options = {
-                use std::os::unix::fs::PermissionsExt;
-                base_options.unix_permissions(meta.permissions().mode())
-            };
-            #[cfg(not(unix))]
-            let options = base_options;
-
-            if meta.file_type().is_symlink() {
-                let link_target = std::fs::read_link(&full)?;
-                let target_str = link_target.to_string_lossy().replace('\\', "/");
-                writer.add_symlink(name, target_str, options)?;
-                continue;
-            }
-            writer.start_file(name, options)?;
-            let mut src = File::open(full)?;
-            loop {
-                let n = src.read(&mut scratch)?;
-                if n == 0 {
-                    break;
-                }
-                writer.write_all(&scratch[..n])?;
-            }
-        }
-        writer.finish()?;
-        Ok(())
-    }
-
-    fn collect_sorted_entries(
-        prefix_base: &Path,
-        current: &Path,
-        out: &mut Vec<(PathBuf, PathBuf)>,
-    ) -> std::io::Result<()> {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(current)?
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .map(|entry| entry.path())
-            .collect();
-        entries.sort();
-        for path in entries {
-            let file_type = std::fs::symlink_metadata(&path)?.file_type();
-            if file_type.is_dir() {
-                Self::collect_sorted_entries(prefix_base, &path, out)?;
-            } else if file_type.is_file() || file_type.is_symlink() {
-                let rel = path
-                    .strip_prefix(prefix_base)
-                    .unwrap_or(&path)
-                    .to_path_buf();
-                out.push((rel, path));
-            }
-        }
-        Ok(())
-    }
 }
-
-#[cfg(test)]
-mod tests;
