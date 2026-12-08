@@ -7,6 +7,9 @@ use crate::verifier::VerifyExpectation;
 /// Protocol-agnostic package download and verification contract driven by an [`crate::UpdateProvider`].
 #[derive(Debug, Clone)]
 pub struct ProviderDownloadRequest {
+    /// Currently running application version used to detect stale cached packages when a live
+    /// fallback artifact (AppImage or Android base APK) is present.
+    pub current_version: Option<String>,
     /// Target version being downloaded.
     pub version: String,
     /// Opaque identifier of the remote artifact.

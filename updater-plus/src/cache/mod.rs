@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
 use crate::blockmap::BlockMap;
 use crate::chunker::ChunkerConfig;
 
+mod fallback;
 #[cfg(test)]
 mod tests;
 
@@ -88,6 +90,26 @@ impl PackageCache {
     /// the local package is re-chunked on demand so differential planning matches the target
     /// release's chunk boundaries.
     pub fn load_base_with_chunker(&self, chunker: ChunkerConfig) -> Option<LocalBasePackage> {
+        self.load_base_for_version(None, chunker)
+    }
+
+    /// Resolves the best available local base package for an application running `current_version`.
+    ///
+    /// When a live fallback artifact (such as a running AppImage or Android base APK) exists on
+    /// disk and the cached `current.pkg` belongs to an older version than `current_version`
+    /// (for example after an out-of-band manual or store upgrade), the live fallback is preferred
+    /// over the stale cache.
+    pub fn load_base_for_version(
+        &self,
+        current_version: Option<&str>,
+        chunker: ChunkerConfig,
+    ) -> Option<LocalBasePackage> {
+        if let Some(running) = current_version
+            && self.cached_package_is_stale_for(running)
+            && let Some(fallback) = self.load_running_appimage(chunker)
+        {
+            return Some(fallback);
+        }
         if let Some(cached) = self.load_cached(chunker) {
             return Some(cached);
         }
@@ -186,8 +208,31 @@ impl PackageCache {
         serde_json::from_slice(&raw).ok()
     }
 
-    /// Removes the cached base package, blockmap, and state metadata files if present.
+    /// Removes the cached base package, blockmap, fallback fingerprint, and state metadata if present.
     pub fn clear(&self) -> Result<()> {
+        self.clear_cached_package()?;
+        fallback::remove_fallback_files(&self.directory)
+    }
+
+    /// Removes the duplicate `current.pkg` cache when a live fallback package (AppImage or Android
+    /// base APK) is already present on disk and matches `running_version`.
+    ///
+    /// Returns `Ok(true)` if the redundant cached package files were removed, or `Ok(false)` when
+    /// no readable fallback exists or the cached version differs from `running_version` (for
+    /// example a pending update downloaded for a newer version).
+    pub fn prune_redundant_package(&self, running_version: &str) -> Result<bool> {
+        let has_readable_fallback = self.appimage_fallback.as_deref().is_some_and(Path::is_file);
+        let cache_matches_running = self
+            .state()
+            .is_some_and(|state| state.version == running_version);
+        if has_readable_fallback && cache_matches_running {
+            self.clear_cached_package()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn clear_cached_package(&self) -> Result<()> {
         for filename in [PACKAGE_FILENAME, BLOCKMAP_FILENAME, STATE_FILENAME] {
             let path = self.directory.join(filename);
             if let Err(err) = std::fs::remove_file(&path)
@@ -197,6 +242,22 @@ impl PackageCache {
             }
         }
         Ok(())
+    }
+
+    fn cached_package_is_stale_for(&self, running_version: &str) -> bool {
+        if !self.appimage_fallback.as_deref().is_some_and(Path::is_file) {
+            return false;
+        }
+        let Some(state) = self.state() else {
+            return true;
+        };
+        match (
+            Version::parse(&state.version),
+            Version::parse(running_version),
+        ) {
+            (Ok(cached), Ok(running)) => cached < running,
+            _ => state.version != running_version,
+        }
     }
 
     fn load_cached(&self, chunker: ChunkerConfig) -> Option<LocalBasePackage> {
@@ -241,11 +302,32 @@ impl PackageCache {
         if !appimage_path.is_file() {
             return None;
         }
-        match BlockMap::generate_from_path(&appimage_path, chunker) {
-            Ok(artifact) => Some(LocalBasePackage {
+        if let Some(blockmap) =
+            fallback::load_persisted_fallback_blockmap(&self.directory, &appimage_path, chunker)
+        {
+            return Some(LocalBasePackage {
                 package_path: appimage_path,
-                blockmap: artifact.blockmap,
-            }),
+                blockmap,
+            });
+        }
+        match BlockMap::generate_from_path(&appimage_path, chunker) {
+            Ok(artifact) => {
+                if let Err(error) = fallback::persist_fallback_blockmap(
+                    &self.directory,
+                    &appimage_path,
+                    chunker,
+                    &artifact.blockmap,
+                ) {
+                    tracing::warn!(
+                        error = %error,
+                        "persist fallback blockmap fingerprint failed"
+                    );
+                }
+                Some(LocalBasePackage {
+                    package_path: appimage_path,
+                    blockmap: artifact.blockmap,
+                })
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "generate blockmap from running AppImage failed");
                 None

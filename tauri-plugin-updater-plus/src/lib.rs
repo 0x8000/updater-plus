@@ -49,12 +49,8 @@ fn cleanup_android_redundant_cache(
 
     // Once Android has installed the update and restarted on the new version, `sourceDir` already
     // holds the base APK; remove the duplicate cached copy in `cacheDir`.
-    let has_readable_base = base_apk.is_some_and(std::path::Path::is_file);
-    let cache_matches_running = cache
-        .state()
-        .is_some_and(|state| state.version == running_version);
-    if has_readable_base && cache_matches_running {
-        let _ = cache.clear();
+    if base_apk.is_some_and(std::path::Path::is_file) {
+        let _ = cache.prune_redundant_package(running_version);
     }
 }
 
@@ -252,7 +248,10 @@ impl Builder {
                     let cache = if matches!(current_tauri_bundle_name(), Some("deb" | "rpm")) {
                         PackageCache::with_appimage_fallback(cache_dir, None)
                     } else {
-                        PackageCache::new(cache_dir)
+                        let cache = PackageCache::new(cache_dir);
+                        let running_version = app.package_info().version.to_string();
+                        let _ = cache.prune_redundant_package(&running_version);
+                        cache
                     };
                     #[cfg(feature = "native-installer")]
                     let installer: Arc<dyn UpdateInstaller> =
@@ -307,37 +306,47 @@ mod tests {
             .expect("seed cache");
 
         // Fresh nonexistent cache_dir must be a clean no-op.
-        let fresh_cache = PackageCache::with_appimage_fallback(dir.path().join("fresh"), None);
+        let fresh_dir = dir.path().join("fresh");
+        let fresh_cache = PackageCache::with_appimage_fallback(fresh_dir.clone(), None);
         cleanup_android_redundant_cache(&fresh_cache, Some(&base_apk), "1.0.0");
+        assert!(!fresh_dir.exists());
+        assert!(base_apk.is_file());
 
         let legacy_pending = cache_dir.join("pending-update.apk");
-        let legacy_tmp = cache_dir.join("pending-update-1234.apk.tmp");
+        let legacy_tmp_a = cache_dir.join("pending-update-1234.apk.tmp");
+        let legacy_tmp_b = cache_dir.join("pending-update-5678.apk.tmp");
         let decoy_prefix_only = cache_dir.join("pending-update-1234.apk");
         let decoy_suffix_only = cache_dir.join("other-1234.apk.tmp");
         for (path, body) in [
             (&legacy_pending, b"legacy".as_slice()),
-            (&legacy_tmp, b"tmp"),
+            (&legacy_tmp_a, b"tmp-a"),
+            (&legacy_tmp_b, b"tmp-b"),
             (&decoy_prefix_only, b"keep-1"),
             (&decoy_suffix_only, b"keep-2"),
         ] {
             std::fs::write(path, body).expect("write fixture");
         }
 
-        // Running v1.0.0 with v2.0.0 cached (pending/cancelled install): keep current.pkg and decoys.
+        // Running v1.0.0 with v2.0.0 cached (pending/cancelled install): keep full cache and decoys.
         cleanup_android_redundant_cache(&cache, Some(&base_apk), "1.0.0");
         assert!(!legacy_pending.exists());
-        assert!(!legacy_tmp.exists());
+        assert!(!legacy_tmp_a.exists());
+        assert!(!legacy_tmp_b.exists());
         assert!(decoy_prefix_only.is_file());
         assert!(decoy_suffix_only.is_file());
         assert!(cache_dir.join("current.pkg").is_file());
+        assert!(cache_dir.join("current.blockmap").is_file());
+        assert!(cache_dir.join("state.json").is_file());
 
-        // Missing, nonexistent, or directory base_apk must preserve current.pkg even on version match.
+        // Missing, nonexistent, or directory base_apk must preserve full cache even on version match.
         let missing_apk = dir.path().join("missing.apk");
         let dir_apk = dir.path().join("not-a-file.apk");
         std::fs::create_dir(&dir_apk).expect("mkdir");
         for bad_base in [None, Some(missing_apk.as_path()), Some(dir_apk.as_path())] {
             cleanup_android_redundant_cache(&cache, bad_base, "2.0.0");
             assert!(cache_dir.join("current.pkg").is_file());
+            assert!(cache_dir.join("current.blockmap").is_file());
+            assert!(cache_dir.join("state.json").is_file());
         }
 
         // Running v2.0.0 with readable base_apk: clear duplicate cache files while keeping decoys.
@@ -348,6 +357,9 @@ mod tests {
         assert!(decoy_prefix_only.is_file());
         assert!(decoy_suffix_only.is_file());
         assert!(cache.state().is_none());
+        // Second call is an idempotent no-op.
+        cleanup_android_redundant_cache(&cache, Some(&base_apk), "2.0.0");
+        assert!(decoy_prefix_only.is_file());
         let fallback = cache
             .load_base()
             .expect("must fall back to installed base apk");

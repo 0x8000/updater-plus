@@ -169,6 +169,7 @@ impl DifferentialDownloader {
         listener: &L,
     ) -> Result<DownloadedPackage> {
         let provider_req = ProviderDownloadRequest {
+            current_version: None,
             version: request.version.clone(),
             artifact: ArtifactId::new(request.artifact_url.as_str()),
             blockmap: Some(ArtifactId::new(request.blockmap_url.as_str())),

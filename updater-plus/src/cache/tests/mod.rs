@@ -303,3 +303,5 @@ fn rechunks_cached_and_fallback_packages_when_requested_chunker_differs() {
     assert_eq!(recovered.package_path, fallback_pkg);
     assert_eq!(recovered.blockmap, expected.blockmap);
 }
+
+mod fallback;
