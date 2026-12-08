@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.6.0](https://github.com/0x8000/updater-plus/compare/v0.5.1...v0.6.0) (2026-12-08)
+
+
+### Features
+
+* add single-pass streaming sha256 artifact verification ([0f96004](https://github.com/0x8000/updater-plus/commit/0f96004ea789e9993b7c21e9d0c9cbfc3f876eb0)), closes [#25](https://github.com/0x8000/updater-plus/issues/25)
+* **blockmap:** embed optional chunker config in blockmap ([8f579d3](https://github.com/0x8000/updater-plus/commit/8f579d323483913e0dcd851d743f38b5f550d786))
+* **cli:** add rsyncable archive packing, deb repacking, and diff diagnostics ([a019152](https://github.com/0x8000/updater-plus/commit/a019152cefe1424a09d488ac2fda930ba4913076))
+* **installer:** support pure-rust multi-frame zstd archives and linux rpm downgrades ([a02e0cb](https://github.com/0x8000/updater-plus/commit/a02e0cb6a0e7af31e0b918c8b308991ae4380da1))
+
+
+### Bug Fixes
+
+* **cache:** validate version freshness, persist fallback blockmap, and prune AppImage duplicates ([ac82ccf](https://github.com/0x8000/updater-plus/commit/ac82ccfc05b26b7fbeaabe9b561848ce81568277))
+* harden verifier, range retries, and platform installers ([#28](https://github.com/0x8000/updater-plus/issues/28)) ([35c5193](https://github.com/0x8000/updater-plus/commit/35c5193166a366186845233d4890357e29a01044)), closes [#21](https://github.com/0x8000/updater-plus/issues/21) [#24](https://github.com/0x8000/updater-plus/issues/24) [#26](https://github.com/0x8000/updater-plus/issues/26)
+
 ## [0.5.1](https://github.com/0x8000/updater-plus/compare/v0.5.0...v0.5.1) (2026-11-29)
 
 
