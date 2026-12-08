@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use crate::blockmap::BlockMap;
 use crate::cache::{CachedPackageState, PackageCache};
-use crate::chunker::ChunkerConfig;
 use crate::listener::DownloadSummary;
 use crate::verifier::{ArtifactVerifier, VerifyExpectation};
 use crate::{Error, Result};
@@ -92,7 +91,8 @@ pub(crate) fn commit_verified_temp_file(
                     "known blockmap disagreed with verified artifact; regenerating local blockmap"
                 );
             }
-            let artifact = BlockMap::generate_from_path(&verified_file, ChunkerConfig::default())?;
+            let chunker = other.map(BlockMap::chunker_config).unwrap_or_default();
+            let artifact = BlockMap::generate_from_path(&verified_file, chunker)?;
             (
                 artifact.blockmap,
                 Some(artifact.sha512),

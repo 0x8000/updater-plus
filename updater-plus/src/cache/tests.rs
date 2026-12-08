@@ -63,6 +63,7 @@ fn leaves_previous_cache_intact_when_commit_blockmap_is_invalid() {
     std::fs::write(&src_v2, vec![0x22u8; 48 * 1024]).expect("write v2");
     let bad_map = BlockMap {
         version: "99".into(),
+        chunker: None,
         files: vec![BlockMapFile {
             name: "file".into(),
             offset: 0,
@@ -211,4 +212,94 @@ fn deserializes_legacy_state_json_without_sha256_field() {
     assert_eq!(state.size, 1024);
     assert_eq!(state.sha512.as_deref(), Some("legacyHash=="));
     assert_eq!(state.sha256, None);
+}
+
+#[test]
+fn rechunks_cached_and_fallback_packages_when_requested_chunker_differs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let payload: Vec<u8> = (0..180_000u32)
+        .map(|i| ((i.wrapping_mul(29) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    let custom = ChunkerConfig {
+        min_size: 4 * 1024,
+        avg_size: 16 * 1024,
+        max_size: 64 * 1024,
+    };
+
+    let fallback_pkg = dir.path().join("MyApp.AppImage");
+    std::fs::write(&fallback_pkg, &payload).expect("write fallback");
+    let cache =
+        PackageCache::with_appimage_fallback(dir.path().join("cache"), Some(fallback_pkg.clone()));
+    assert!(cache.has_base());
+
+    let fallback_custom = cache
+        .load_base_with_chunker(custom)
+        .expect("load fallback with custom chunker");
+    assert_eq!(fallback_custom.package_path, fallback_pkg);
+    assert_eq!(fallback_custom.blockmap.chunker_config(), custom);
+    let expected = BlockMap::generate(payload.as_slice(), "file", custom).expect("expected");
+    assert_eq!(fallback_custom.blockmap, expected.blockmap);
+
+    // Seed with default chunker, then request custom chunker: cache must re-chunk seamlessly.
+    cache
+        .seed_from_file(&fallback_pkg, "1.0.0")
+        .expect("seed default");
+    let rechunked = cache
+        .load_base_with_chunker(custom)
+        .expect("rechunk cached package");
+    assert_eq!(rechunked.package_path, dir.path().join("cache/current.pkg"));
+    assert_eq!(rechunked.blockmap, expected.blockmap);
+
+    let invalid_chunker = ChunkerConfig {
+        min_size: 512,
+        avg_size: 16 * 1024,
+        max_size: 64 * 1024,
+    };
+
+    // `has_base()` negative and partial-cache boundaries.
+    let empty_cache = PackageCache::with_appimage_fallback(
+        dir.path().join("empty"),
+        Some(dir.path().join("missing.AppImage")),
+    );
+    assert!(!empty_cache.has_base());
+    std::fs::create_dir_all(dir.path().join("empty")).expect("mkdir");
+    std::fs::write(dir.path().join("empty/current.pkg"), b"orphan").expect("orphan pkg");
+    assert!(
+        !empty_cache.has_base(),
+        "orphan current.pkg without current.blockmap must not report has_base()"
+    );
+
+    // Invalid chunker returns None cleanly for both cached and fallback packages.
+    assert!(cache.load_base_with_chunker(invalid_chunker).is_none());
+
+    // `seed_from_file_with_chunker` persists custom chunker on disk and rejects invalid configs
+    // without clobbering the existing cache.
+    let no_fallback_cache =
+        PackageCache::with_appimage_fallback(dir.path().join("custom-cache"), None);
+    assert!(!no_fallback_cache.has_base());
+    no_fallback_cache
+        .seed_from_file_with_chunker(&fallback_pkg, "2.0.0", custom)
+        .expect("seed with custom chunker");
+    assert!(no_fallback_cache.has_base());
+    let persisted = BlockMap::from_bytes(
+        &std::fs::read(dir.path().join("custom-cache/current.blockmap")).expect("read map"),
+    )
+    .expect("decode map");
+    assert_eq!(persisted, expected.blockmap);
+    assert!(matches!(
+        no_fallback_cache.seed_from_file_with_chunker(&fallback_pkg, "3.0.0", invalid_chunker),
+        Err(Error::InvalidBlockMap(ref msg)) if msg.contains("min_size")
+    ));
+    assert_eq!(
+        no_fallback_cache.state().expect("preserved state").version,
+        "2.0.0"
+    );
+
+    // Corrupted cached package size must still fall back when requesting a custom chunker.
+    std::fs::write(dir.path().join("cache/current.pkg"), b"truncated").expect("corrupt cached");
+    let recovered = cache
+        .load_base_with_chunker(custom)
+        .expect("fallback on corrupt cache with custom chunker");
+    assert_eq!(recovered.package_path, fallback_pkg);
+    assert_eq!(recovered.blockmap, expected.blockmap);
 }

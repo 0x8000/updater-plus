@@ -47,22 +47,12 @@ pub(super) async fn prepare_differential(
         });
     };
 
-    let cache_clone = cache.clone();
-    let loaded_base = match tokio::task::spawn_blocking(move || cache_clone.load_base()).await {
-        Ok(base) => base,
-        Err(error) => {
-            return Ok(PlanResolution::Fallback {
-                reason: format!("load cached base package panicked: {error}"),
-                blockmap: None,
-            });
-        }
-    };
-    let Some(base) = loaded_base else {
+    if !cache.has_base() {
         return Ok(PlanResolution::Fallback {
             reason: "no cached base package available".into(),
             blockmap: None,
         });
-    };
+    }
 
     let raw_blockmap = match provider
         .fetch_blockmap(blockmap_id, MAX_BLOCKMAP_WIRE_BYTES, &request.overrides)
@@ -105,6 +95,28 @@ pub(super) async fn prepare_differential(
             blockmap: None,
         });
     }
+
+    let cache_clone = cache.clone();
+    let chunker = remote_blockmap.chunker_config();
+    let loaded_base = match tokio::task::spawn_blocking(move || {
+        cache_clone.load_base_with_chunker(chunker)
+    })
+    .await
+    {
+        Ok(base) => base,
+        Err(error) => {
+            return Ok(PlanResolution::Fallback {
+                reason: format!("load cached base package panicked: {error}"),
+                blockmap: Some(remote_blockmap),
+            });
+        }
+    };
+    let Some(base) = loaded_base else {
+        return Ok(PlanResolution::Fallback {
+            reason: "no cached base package available".into(),
+            blockmap: Some(remote_blockmap),
+        });
+    };
 
     let max_range_gap = request
         .max_range_gap

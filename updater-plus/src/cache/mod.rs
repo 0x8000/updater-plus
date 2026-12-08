@@ -66,12 +66,32 @@ impl PackageCache {
         &self.directory
     }
 
-    /// Resolves the best available local base package, falling back to `$APPIMAGE` when running as an AppImage.
+    /// Returns true if a cached package pair or configured fallback file currently exists on disk.
+    pub fn has_base(&self) -> bool {
+        let has_cached = self.directory.join(PACKAGE_FILENAME).is_file()
+            && self.directory.join(BLOCKMAP_FILENAME).is_file();
+        let has_fallback = self
+            .appimage_fallback
+            .as_ref()
+            .is_some_and(|path| path.is_file());
+        has_cached || has_fallback
+    }
+
+    /// Resolves the best available local base package using [`ChunkerConfig::default`].
     pub fn load_base(&self) -> Option<LocalBasePackage> {
-        if let Some(cached) = self.load_cached() {
+        self.load_base_with_chunker(ChunkerConfig::default())
+    }
+
+    /// Resolves the best available local base package chunked with `chunker`.
+    ///
+    /// When the cached blockmap was produced with different chunker parameters than `chunker`,
+    /// the local package is re-chunked on demand so differential planning matches the target
+    /// release's chunk boundaries.
+    pub fn load_base_with_chunker(&self, chunker: ChunkerConfig) -> Option<LocalBasePackage> {
+        if let Some(cached) = self.load_cached(chunker) {
             return Some(cached);
         }
-        self.load_running_appimage()
+        self.load_running_appimage(chunker)
     }
 
     /// Commits a verified downloaded package and its blockmap into the cache atomically.
@@ -135,8 +155,18 @@ impl PackageCache {
 
     /// Seeds the cache from an existing package file on disk without removing the source file.
     pub fn seed_from_file(&self, package_path: &Path, version: &str) -> Result<LocalBasePackage> {
+        self.seed_from_file_with_chunker(package_path, version, ChunkerConfig::default())
+    }
+
+    /// Seeds the cache from an existing package file using an explicit FastCDC `chunker`.
+    pub fn seed_from_file_with_chunker(
+        &self,
+        package_path: &Path,
+        version: &str,
+        chunker: ChunkerConfig,
+    ) -> Result<LocalBasePackage> {
         std::fs::create_dir_all(&self.directory)?;
-        let artifact = BlockMap::generate_from_path(package_path, ChunkerConfig::default())?;
+        let artifact = BlockMap::generate_from_path(package_path, chunker)?;
         let state = CachedPackageState {
             version: version.to_string(),
             size: artifact.size,
@@ -169,7 +199,7 @@ impl PackageCache {
         Ok(())
     }
 
-    fn load_cached(&self) -> Option<LocalBasePackage> {
+    fn load_cached(&self, chunker: ChunkerConfig) -> Option<LocalBasePackage> {
         let package_path = self.directory.join(PACKAGE_FILENAME);
         let blockmap_path = self.directory.join(BLOCKMAP_FILENAME);
         if !package_path.is_file() || !blockmap_path.is_file() {
@@ -186,18 +216,32 @@ impl PackageCache {
             );
             return None;
         }
+        let blockmap = if blockmap.chunker_config() == chunker {
+            blockmap
+        } else {
+            match BlockMap::generate_from_path(&package_path, chunker) {
+                Ok(artifact) => artifact.blockmap,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "re-chunk cached package with remote chunker config failed"
+                    );
+                    return None;
+                }
+            }
+        };
         Some(LocalBasePackage {
             package_path,
             blockmap,
         })
     }
 
-    fn load_running_appimage(&self) -> Option<LocalBasePackage> {
+    fn load_running_appimage(&self, chunker: ChunkerConfig) -> Option<LocalBasePackage> {
         let appimage_path = self.appimage_fallback.clone()?;
         if !appimage_path.is_file() {
             return None;
         }
-        match BlockMap::generate_from_path(&appimage_path, ChunkerConfig::default()) {
+        match BlockMap::generate_from_path(&appimage_path, chunker) {
             Ok(artifact) => Some(LocalBasePackage {
                 package_path: appimage_path,
                 blockmap: artifact.blockmap,

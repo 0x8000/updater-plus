@@ -125,6 +125,7 @@ fn verifies_electron_truncated_sha256_and_rejects_short_or_invalid_hashes() {
 fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
     let bad_version = BlockMap {
         version: "1".into(),
+        chunker: None,
         files: vec![BlockMapFile {
             name: "file".into(),
             offset: 0,
@@ -139,6 +140,7 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
 
     let empty_files = BlockMap {
         version: "2".into(),
+        chunker: None,
         files: vec![],
     };
     assert!(matches!(
@@ -148,6 +150,7 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
 
     let mismatch = BlockMap {
         version: "2".into(),
+        chunker: None,
         files: vec![BlockMapFile {
             name: "file".into(),
             offset: 0,
@@ -162,6 +165,7 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
 
     let zero_block = BlockMap {
         version: "2".into(),
+        chunker: None,
         files: vec![BlockMapFile {
             name: "file".into(),
             offset: 0,
@@ -176,6 +180,7 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
 
     let overflow = BlockMap {
         version: "2".into(),
+        chunker: None,
         files: vec![BlockMapFile {
             name: "file".into(),
             offset: u64::MAX - 5,
@@ -190,6 +195,7 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
 
     let overlapping = BlockMap {
         version: "2".into(),
+        chunker: None,
         files: vec![
             BlockMapFile {
                 name: "first".into(),
@@ -253,4 +259,86 @@ fn rejects_corrupt_or_unsupported_blockmaps_with_typed_errors() {
     assert_eq!(empty_artifact.blockmap.total_size(), 0);
     assert_eq!(empty_artifact.blockmap.block_count(), 0);
     assert!(empty_artifact.blockmap.files[0].checksums.is_empty());
+}
+
+#[test]
+fn embeds_custom_chunker_config_and_omits_default_for_electron_compatibility() {
+    let payload: Vec<u8> = (0..180_000u32)
+        .map(|i| ((i.wrapping_mul(29) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+
+    let default_artifact =
+        BlockMap::generate(payload.as_slice(), "file", ChunkerConfig::default()).expect("default");
+    assert_eq!(default_artifact.blockmap.chunker, None);
+    assert_eq!(
+        default_artifact.blockmap.chunker_config(),
+        ChunkerConfig::default()
+    );
+    let default_value = serde_json::to_value(&default_artifact.blockmap).expect("json value");
+    assert!(
+        default_value.get("chunker").is_none(),
+        "default chunker config must be omitted from JSON for Electron v2 wire compatibility"
+    );
+
+    let custom = ChunkerConfig {
+        min_size: 4 * 1024,
+        avg_size: 16 * 1024,
+        max_size: 64 * 1024,
+    };
+    let custom_artifact =
+        BlockMap::generate(payload.as_slice(), "file", custom).expect("custom chunker");
+    assert_eq!(custom_artifact.blockmap.chunker, Some(custom));
+    assert_eq!(custom_artifact.blockmap.chunker_config(), custom);
+    assert_ne!(
+        custom_artifact.blockmap.files[0].sizes, default_artifact.blockmap.files[0].sizes,
+        "custom chunker must alter chunk boundaries"
+    );
+    assert!(
+        custom_artifact.blockmap.files[0]
+            .sizes
+            .iter()
+            .all(|&s| (s as usize) <= custom.max_size)
+    );
+    let custom_value = serde_json::to_value(&custom_artifact.blockmap).expect("custom json");
+    assert_eq!(
+        custom_value.get("chunker"),
+        Some(&serde_json::json!({
+            "minSize": custom.min_size,
+            "avgSize": custom.avg_size,
+            "maxSize": custom.max_size,
+        }))
+    );
+
+    let encoded = custom_artifact.blockmap.to_gzip_bytes().expect("gzip");
+    let decoded = BlockMap::from_bytes(&encoded).expect("decode");
+    assert_eq!(decoded, custom_artifact.blockmap);
+    assert_eq!(decoded.chunker_config(), custom);
+
+    // Electron v2 blockmaps without a `chunker` field default to ChunkerConfig::default().
+    let legacy_json = br#"{"version":"2","files":[{"name":"file","offset":0,"checksums":["ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="],"sizes":[3]}]}"#;
+    let legacy = BlockMap::from_bytes(legacy_json).expect("legacy blockmap");
+    assert_eq!(legacy.chunker, None);
+    assert_eq!(legacy.chunker_config(), ChunkerConfig::default());
+
+    // Explicit default chunker JSON still resolves to ChunkerConfig::default().
+    let explicit_default = br#"{"version":"2","chunker":{"minSize":16384,"avgSize":65536,"maxSize":262144},"files":[{"name":"file","offset":0,"checksums":["ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="],"sizes":[3]}]}"#;
+    let explicit = BlockMap::from_bytes(explicit_default).expect("explicit default chunker");
+    assert_eq!(explicit.chunker_config(), ChunkerConfig::default());
+
+    // Invalid embedded chunker parameters must fail both decode and gzip encode validation.
+    let bad_chunker = br#"{"version":"2","chunker":{"minSize":512,"avgSize":16384,"maxSize":65536},"files":[{"name":"file","offset":0,"checksums":["ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="],"sizes":[3]}]}"#;
+    assert!(matches!(
+        BlockMap::from_bytes(bad_chunker),
+        Err(Error::InvalidBlockMap(ref msg)) if msg.contains("min_size")
+    ));
+    let mut invalid_map = custom_artifact.blockmap;
+    invalid_map.chunker = Some(ChunkerConfig {
+        min_size: 32 * 1024,
+        avg_size: 16 * 1024,
+        max_size: 64 * 1024,
+    });
+    assert!(matches!(
+        invalid_map.to_gzip_bytes(),
+        Err(Error::InvalidBlockMap(ref msg)) if msg.contains("min_size <= avg_size")
+    ));
 }

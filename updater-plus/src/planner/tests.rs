@@ -5,6 +5,7 @@ use crate::blockmap::{BlockMap, BlockMapFile};
 fn make_map(blocks: &[(&str, u32)]) -> BlockMap {
     BlockMap {
         version: "2".into(),
+        chunker: None,
         files: vec![BlockMapFile {
             name: "file".into(),
             offset: 0,
@@ -154,6 +155,7 @@ fn evaluates_full_fallback_threshold_and_boundary_cases() {
 
     let invalid = BlockMap {
         version: "9".into(),
+        chunker: None,
         files: vec![],
     };
     assert!(matches!(

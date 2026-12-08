@@ -9,6 +9,7 @@ use super::{
     ranges_cover_offset, seeded_cache, spawn_server,
 };
 use crate::blockmap::BlockMap;
+use crate::cache::PackageCache;
 use crate::chunker::ChunkerConfig;
 use crate::listener::{DownloadEvent, DownloadMode, DummyListener};
 
@@ -224,4 +225,89 @@ async fn differential_download_verifies_with_sha256_only_expectation() {
     assert_eq!(result.summary.mode, DownloadMode::Differential);
     assert!(result.summary.saved_percent > 75.0);
     assert_eq!(std::fs::read(&result.path).expect("read"), v2);
+}
+
+#[tokio::test]
+async fn differential_download_matches_remote_custom_chunker_from_fallback_and_default_cache() {
+    let (v1, v2) = build_v1_and_v2();
+    let custom = ChunkerConfig {
+        min_size: 4 * 1024,
+        avg_size: 16 * 1024,
+        max_size: 64 * 1024,
+    };
+    let v2_artifact = BlockMap::generate(v2.as_slice(), "file", custom).expect("custom v2 map");
+    assert_eq!(v2_artifact.blockmap.chunker, Some(custom));
+    let gz_map = v2_artifact.blockmap.to_gzip_bytes().expect("gz");
+
+    let state = MockServerState::new(
+        v2.clone(),
+        Some(gz_map),
+        ServerRangeMode::MultipartAndSingle,
+    );
+    let base_url = spawn_server(state.clone()).await;
+
+    // Case 1: uncached fallback file (AppImage / Android base.apk) re-chunked with remote config.
+    let temp_fallback = tempfile::tempdir().expect("temp fallback");
+    let fallback_path = temp_fallback.path().join("MyApp.AppImage");
+    std::fs::write(&fallback_path, &v1).expect("write fallback");
+    let fallback_cache = PackageCache::with_appimage_fallback(
+        temp_fallback.path().join("cache"),
+        Some(fallback_path),
+    );
+    let dl_fallback =
+        DifferentialDownloader::http(HeaderMap::new(), fallback_cache, TransferOptions::default())
+            .expect("downloader");
+    let req = make_request(&base_url, v2.len() as u64, Some(v2_artifact.sha512.clone()));
+    let res_fallback = dl_fallback
+        .download(&req, &DummyListener)
+        .await
+        .expect("custom-chunker fallback diff");
+    assert_eq!(res_fallback.summary.mode, DownloadMode::Differential);
+    assert!(
+        res_fallback.summary.saved_percent > 85.0,
+        "expected >85% reuse with matching 16KiB chunker, got {:.2}%",
+        res_fallback.summary.saved_percent
+    );
+    let case1_reqs = state.requests.load(Ordering::SeqCst);
+    let case1_bytes = state.bytes_sent.load(Ordering::SeqCst);
+    assert_eq!(case1_reqs, 1);
+    assert!(
+        case1_bytes < v2.len() / 5,
+        "expected <20% wire bytes for Case 1, sent {case1_bytes}/{}",
+        v2.len()
+    );
+    assert_eq!(std::fs::read(&res_fallback.path).expect("read"), v2);
+    let persisted_fallback = BlockMap::from_bytes(
+        &std::fs::read(temp_fallback.path().join("cache/current.blockmap")).expect("read map"),
+    )
+    .expect("decode persisted fallback map");
+    assert_eq!(persisted_fallback.chunker, Some(custom));
+    assert_eq!(persisted_fallback, v2_artifact.blockmap);
+
+    // Case 2: previously cached package seeded with default 64KiB chunker migrates seamlessly.
+    let temp_cached = tempfile::tempdir().expect("temp cached");
+    let cached = seeded_cache(&temp_cached, &v1);
+    let dl_cached =
+        DifferentialDownloader::http(HeaderMap::new(), cached, TransferOptions::default())
+            .expect("downloader");
+    let res_cached = dl_cached
+        .download(&req, &DummyListener)
+        .await
+        .expect("custom-chunker cached diff");
+    assert_eq!(res_cached.summary.mode, DownloadMode::Differential);
+    assert!(res_cached.summary.saved_percent > 85.0);
+    assert_eq!(state.requests.load(Ordering::SeqCst) - case1_reqs, 1);
+    let case2_bytes = state.bytes_sent.load(Ordering::SeqCst) - case1_bytes;
+    assert!(
+        case2_bytes < v2.len() / 5,
+        "expected <20% wire bytes for Case 2, sent {case2_bytes}/{}",
+        v2.len()
+    );
+    assert_eq!(std::fs::read(&res_cached.path).expect("read"), v2);
+    let persisted_cached = BlockMap::from_bytes(
+        &std::fs::read(temp_cached.path().join("cache/current.blockmap")).expect("read map"),
+    )
+    .expect("decode persisted cached map");
+    assert_eq!(persisted_cached.chunker, Some(custom));
+    assert_eq!(persisted_cached, v2_artifact.blockmap);
 }
