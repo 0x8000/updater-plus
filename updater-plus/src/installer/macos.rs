@@ -7,6 +7,7 @@ use flate2::read::MultiGzDecoder;
 
 use super::InstallContext;
 use super::codesign::{MacosCodeSignVerifier, MacosSigningRequirement};
+use crate::zstd_stream::{MultiFrameZstdDecoder, is_zstd_magic};
 use crate::{Error, Result};
 
 /// macOS `.app` bundle installer supporting direct replacement and AppleScript elevation.
@@ -24,7 +25,10 @@ impl MacosInstaller {
         let len = File::open(package_path)?.read(&mut header)?;
         let header = &header[..len];
 
-        let parent_dir = context.extract_path.parent();
+        let parent_dir = context
+            .extract_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty());
         let tmp_extract = match parent_dir
             .map(|dir| {
                 tempfile::Builder::new()
@@ -47,10 +51,14 @@ impl MacosInstaller {
         let extracted_app = if infer::archive::is_zip(header) {
             Self::extract_app_from_zip(package_path, tmp_extract.path())?
         } else if infer::archive::is_gz(header) {
-            Self::extract_app_from_targz(package_path, tmp_extract.path())?
+            let decoder = MultiGzDecoder::new(File::open(package_path)?);
+            Self::extract_app_from_tar(decoder, tmp_extract.path())?
+        } else if is_zstd_magic(header) {
+            let decoder = MultiFrameZstdDecoder::new(File::open(package_path)?);
+            Self::extract_app_from_tar(decoder, tmp_extract.path())?
         } else {
             return Err(Error::InvalidPackageFormat(
-                "macOS update package must be a .zip or .app.tar.gz archive".into(),
+                "macOS update package must be a .zip, .app.tar.gz, or .app.tar.zst archive".into(),
             ));
         };
 
@@ -139,10 +147,8 @@ impl MacosInstaller {
         }
     }
 
-    fn extract_app_from_targz(archive_path: &Path, dest: &Path) -> Result<PathBuf> {
-        let file = File::open(archive_path)?;
-        let decoder = MultiGzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
+    pub(crate) fn extract_app_from_tar<R: Read>(reader: R, dest: &Path) -> Result<PathBuf> {
+        let mut archive = tar::Archive::new(reader);
         archive.unpack(dest)?;
         Self::locate_app_bundle(dest)
     }
@@ -167,8 +173,11 @@ impl MacosInstaller {
 
     fn locate_app_bundle(dir: &Path) -> Result<PathBuf> {
         for entry in std::fs::read_dir(dir)? {
-            let path = entry?.path();
-            if path.is_dir()
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let path = entry.path();
+            if !file_type.is_symlink()
+                && file_type.is_dir()
                 && path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))

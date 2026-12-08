@@ -10,6 +10,7 @@ fn unsupported_installer_returns_unsupported_platform() {
         extract_path: PathBuf::from("/tmp/myapp"),
         bundle_type: None,
         restart_after_install: false,
+        is_downgrade: false,
         windows: None,
     };
     assert!(matches!(
@@ -56,6 +57,7 @@ fn android_installer_validates_apk_zip_magic_before_launching() {
         extract_path: PathBuf::from("/tmp"),
         bundle_type: None,
         restart_after_install: false,
+        is_downgrade: false,
         windows: None,
     };
 

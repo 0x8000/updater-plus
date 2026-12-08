@@ -43,6 +43,9 @@ pub struct InstallContext {
     pub bundle_type: Option<String>,
     /// Whether the installer should relaunch the application after completing (Windows).
     pub restart_after_install: bool,
+    /// Whether this installation downgrades from a newer installed version (e.g., selects
+    /// `dnf downgrade` and `--oldpackage` on RPM-based Linux systems).
+    pub is_downgrade: bool,
     /// Optional Windows installer configuration.
     pub windows: Option<WindowsConfig>,
 }

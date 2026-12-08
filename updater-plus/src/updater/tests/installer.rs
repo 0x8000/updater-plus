@@ -177,3 +177,135 @@ async fn custom_update_installer_overrides_default_platform_backend() {
         &[("0.2.0".to_string(), bundle_bytes)]
     );
 }
+
+#[tokio::test]
+async fn install_file_propagates_is_downgrade_only_when_target_is_older_than_current() {
+    #[derive(Debug)]
+    struct FlagRecorder {
+        records: Arc<Mutex<Vec<(String, bool)>>>,
+    }
+
+    impl UpdateInstaller for FlagRecorder {
+        fn install(&self, _package_path: &Path, context: &InstallContext) -> crate::Result<()> {
+            self.records
+                .lock()
+                .expect("lock")
+                .push((context.version.clone(), context.is_downgrade));
+            Ok(())
+        }
+    }
+
+    let state = ReleaseServerState::default();
+    let base_url = spawn_release_server(state.clone()).await;
+    let payload = b"rpm-payload-bytes".to_vec();
+    let art = BlockMap::generate(payload.as_slice(), "file", ChunkerConfig::default()).expect("bm");
+
+    for (manifest_name, version) in [("v1.json", "1.5.0"), ("v3.json", "3.0.0")] {
+        let asset_name = format!("app-{version}.rpm");
+        let manifest = serde_json::json!({
+            "version": version,
+            "platforms": {
+                "linux-x86_64-rpm": {
+                    "url": base_url.join(&asset_name).expect("url"),
+                    "sha512": art.sha512,
+                    "size": art.size,
+                }
+            }
+        });
+        let mut files = state.files.lock().expect("lock");
+        files.insert(
+            manifest_name.into(),
+            serde_json::to_vec(&manifest).expect("json"),
+        );
+        files.insert(asset_name, payload.clone());
+    }
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::new(FlagRecorder {
+        records: Arc::clone(&records),
+    });
+    let allow_down_cfg = crate::Config {
+        allow_downgrades: true,
+        ..crate::Config::default()
+    };
+
+    // 2.0.0 -> 1.5.0 with allow_downgrades(true) must set is_downgrade = true.
+    let downgrade_updater = UpdaterBuilder::new(
+        "app".into(),
+        Version::new(2, 0, 0),
+        temp.path().join("app"),
+        PackageCache::with_appimage_fallback(temp.path().join("cache-down"), None),
+    )
+    .config(allow_down_cfg.clone())
+    .target("linux-x86_64-rpm")
+    .endpoints(vec![base_url.join("v1.json").expect("url")])
+    .installer(recorder.clone())
+    .build()
+    .expect("downgrade updater");
+    let downgrade = downgrade_updater
+        .check()
+        .await
+        .expect("check")
+        .expect("downgrade update");
+    downgrade
+        .download_and_install(&RecordingListener::default())
+        .await
+        .expect("install downgrade");
+
+    // 2.0.0 -> 3.0.0 with allow_downgrades(true) must keep is_downgrade = false.
+    let upgrade_updater = UpdaterBuilder::new(
+        "app".into(),
+        Version::new(2, 0, 0),
+        temp.path().join("app"),
+        PackageCache::with_appimage_fallback(temp.path().join("cache-up"), None),
+    )
+    .config(allow_down_cfg)
+    .target("linux-x86_64-rpm")
+    .endpoints(vec![base_url.join("v3.json").expect("url")])
+    .installer(recorder)
+    .build()
+    .expect("upgrade updater");
+    let upgrade = upgrade_updater
+        .check()
+        .await
+        .expect("check")
+        .expect("upgrade update");
+    upgrade
+        .download_and_install(&RecordingListener::default())
+        .await
+        .expect("install upgrade");
+
+    let dummy_pkg = temp.path().join("dummy.rpm");
+    std::fs::write(&dummy_pkg, b"rpm").expect("write dummy");
+
+    // allow_downgrades = false must force is_downgrade = false even when target < current.
+    let mut disallowed = downgrade.clone();
+    disallowed.config.allow_downgrades = false;
+    disallowed.install_file(&dummy_pkg).expect("disallowed");
+
+    // Equal version, prerelease downgrade (2.0.0 -> 2.0.0-rc.1), and unparseable version.
+    let mut equal = downgrade.clone();
+    equal.version = "2.0.0".into();
+    equal.install_file(&dummy_pkg).expect("equal");
+
+    let mut pre_down = downgrade.clone();
+    pre_down.version = "2.0.0-rc.1".into();
+    pre_down.install_file(&dummy_pkg).expect("prerelease down");
+
+    let mut invalid = downgrade.clone();
+    invalid.version = "not-semver".into();
+    invalid.install_file(&dummy_pkg).expect("invalid version");
+
+    assert_eq!(
+        records.lock().expect("lock").as_slice(),
+        &[
+            ("1.5.0".to_string(), true),
+            ("3.0.0".to_string(), false),
+            ("1.5.0".to_string(), false),
+            ("2.0.0".to_string(), false),
+            ("2.0.0-rc.1".to_string(), true),
+            ("not-semver".to_string(), false),
+        ]
+    );
+}

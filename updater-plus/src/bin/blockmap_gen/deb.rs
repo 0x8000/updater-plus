@@ -3,8 +3,16 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
+use updater_plus::zstd_stream::MultiFrameZstdDecoder;
 
 use crate::rsyncable::RsyncableGzipWriter;
+
+#[derive(Clone, Copy)]
+enum DebDataCompression {
+    None,
+    Gzip,
+    Zstd,
+}
 
 const AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 const AR_HEADER_LEN: usize = 60;
@@ -31,9 +39,14 @@ pub(crate) fn repack_deb(input: &Path, output: &Path) -> updater_plus::Result<()
     let mut repacked_data = false;
 
     for member in members {
-        if member.name == "data.tar.gz" || member.name == "data.tar" {
-            let is_gzip = member.name.ends_with(".gz");
-            let repacked = repack_data_tar(&member.data, is_gzip)?;
+        let compression = match member.name.as_str() {
+            "data.tar" => Some(DebDataCompression::None),
+            "data.tar.gz" => Some(DebDataCompression::Gzip),
+            "data.tar.zst" => Some(DebDataCompression::Zstd),
+            _ => None,
+        };
+        if let Some(compression) = compression {
+            let repacked = repack_data_tar(&member.data, compression)?;
             out_members.push(ArMember {
                 name: "data.tar.gz".to_string(),
                 data: repacked,
@@ -41,7 +54,7 @@ pub(crate) fn repack_deb(input: &Path, output: &Path) -> updater_plus::Result<()
             repacked_data = true;
         } else if member.name.starts_with("data.tar.") {
             return Err(updater_plus::Error::InvalidPackageFormat(format!(
-                "unsupported .deb data payload '{}'; expected data.tar or data.tar.gz",
+                "unsupported .deb data payload '{}'; expected data.tar, data.tar.gz, or data.tar.zst",
                 member.name
             )));
         } else {
@@ -61,11 +74,18 @@ pub(crate) fn repack_deb(input: &Path, output: &Path) -> updater_plus::Result<()
     Ok(())
 }
 
-fn repack_data_tar(raw_payload: &[u8], is_gzip: bool) -> updater_plus::Result<Vec<u8>> {
-    let mut records = if is_gzip {
-        read_tar_records(MultiGzDecoder::new(Cursor::new(raw_payload)))?
-    } else {
-        read_tar_records(Cursor::new(raw_payload))?
+fn repack_data_tar(
+    raw_payload: &[u8],
+    compression: DebDataCompression,
+) -> updater_plus::Result<Vec<u8>> {
+    let mut records = match compression {
+        DebDataCompression::None => read_tar_records(Cursor::new(raw_payload))?,
+        DebDataCompression::Gzip => {
+            read_tar_records(MultiGzDecoder::new(Cursor::new(raw_payload)))?
+        }
+        DebDataCompression::Zstd => {
+            read_tar_records(MultiFrameZstdDecoder::new(Cursor::new(raw_payload)))?
+        }
     };
 
     // Place non-hardlink entries before hardlinks so single-pass `dpkg`/`tar` extractors always

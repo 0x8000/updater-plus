@@ -7,12 +7,18 @@ use flate2::{Compression, GzBuilder};
 use super::archive::{fastcdc_saved_percent, synthetic_binary_blob};
 use crate::deb::repack_deb;
 
-fn write_test_deb(path: &Path, control: &[u8], data_tar_name: &str, data_payload: &[u8]) {
+pub(super) fn write_test_deb(
+    path: &Path,
+    control_name: &str,
+    control: &[u8],
+    data_tar_name: &str,
+    data_payload: &[u8],
+) {
     let mut out = Vec::new();
     out.extend_from_slice(b"!<arch>\n");
     for (name, body) in [
         ("debian-binary", b"2.0\n".as_slice()),
-        ("control.tar.gz", control),
+        (control_name, control),
         (data_tar_name, data_payload),
     ] {
         let hdr = format!(
@@ -28,6 +34,39 @@ fn write_test_deb(path: &Path, control: &[u8], data_tar_name: &str, data_payload
     std::fs::write(path, out).expect("write deb");
 }
 
+pub(super) fn parse_test_ar(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
+    assert_eq!(&raw[..8], b"!<arch>\n");
+    let mut pos = 8usize;
+    let mut out = Vec::new();
+    while pos < raw.len() {
+        let header = &raw[pos..pos + 60];
+        assert_eq!(&header[58..60], b"`\n", "ar header terminator");
+        let name = std::str::from_utf8(&header[0..16])
+            .expect("name")
+            .trim_end()
+            .trim_end_matches('/')
+            .to_string();
+        let mtime = std::str::from_utf8(&header[16..28]).expect("mtime").trim();
+        let uid = std::str::from_utf8(&header[28..34]).expect("uid").trim();
+        let gid = std::str::from_utf8(&header[34..40]).expect("gid").trim();
+        let mode = std::str::from_utf8(&header[40..48]).expect("mode").trim();
+        assert_eq!((mtime, uid, gid, mode), ("0", "0", "0", "100644"));
+        let sz: usize = std::str::from_utf8(&header[48..58])
+            .expect("sz")
+            .trim()
+            .parse()
+            .expect("parse sz");
+        let body_start = pos + 60;
+        let body_end = body_start + sz;
+        out.push((name, raw[body_start..body_end].to_vec()));
+        if sz % 2 == 1 {
+            assert_eq!(raw[body_end], b'\n', "odd-sized ar member must have LF pad");
+        }
+        pos = body_end + (sz & 1);
+    }
+    out
+}
+
 #[test]
 fn repack_deb_preserves_control_setuid_reorders_hardlinks_and_enables_blockmap_reuse() {
     let temp = tempfile::tempdir().expect("temp dir");
@@ -40,8 +79,7 @@ fn repack_deb_preserves_control_setuid_reorders_hardlinks_and_enables_blockmap_r
             .write(Vec::new(), Compression::best());
         let mut tar = tar::Builder::new(gz);
 
-        // Intentionally place a hardlink BEFORE its target in the source archive to verify
-        // repack-deb sorts non-hardlinks first for single-pass dpkg extraction.
+        // Place hardlink BEFORE its target to verify repack-deb orders non-hardlinks first.
         let mut link_hdr = tar::Header::new_gnu();
         link_hdr.set_entry_type(tar::EntryType::Link);
         link_hdr.set_mode(0o755);
@@ -89,12 +127,14 @@ fn repack_deb_preserves_control_setuid_reorders_hardlinks_and_enables_blockmap_r
     let solid_v2 = temp.path().join("v2_solid.deb");
     write_test_deb(
         &solid_v1,
+        "control.tar.gz",
         control,
         "data.tar.gz",
         &build_solid_data(b"app-v1"),
     );
     write_test_deb(
         &solid_v2,
+        "control.tar.gz",
         control,
         "data.tar.gz",
         &build_solid_data(b"app-v2-changed"),
@@ -105,7 +145,6 @@ fn repack_deb_preserves_control_setuid_reorders_hardlinks_and_enables_blockmap_r
     repack_deb(&solid_v1, &repacked_v1).expect("repack v1");
     repack_deb(&solid_v2, &repacked_v2).expect("repack v2");
 
-    // In-place repack produces identical bytes and preserves the file.
     let before_inplace = std::fs::read(&repacked_v2).expect("read v2");
     repack_deb(&repacked_v2, &repacked_v2).expect("repack in-place");
     assert_eq!(std::fs::read(&repacked_v2).expect("after"), before_inplace);
@@ -125,53 +164,16 @@ fn repack_deb_preserves_control_setuid_reorders_hardlinks_and_enables_blockmap_r
         "repacked .deb must achieve high blockmap reuse, got {repacked_saved:.2}%"
     );
 
-    // Inspect repacked ar + tar contents: ar normalized, control preserved, setuid & payloads intact.
-    let raw = std::fs::read(&repacked_v2).expect("read repacked");
-    assert_eq!(&raw[..8], b"!<arch>\n");
-    let mut pos = 8usize;
-    let mut member_names = Vec::new();
-    let mut seen_debian_binary = Vec::new();
-    let mut seen_control = Vec::new();
-    let mut data_gz = Vec::new();
-    while pos < raw.len() {
-        let name = std::str::from_utf8(&raw[pos..pos + 16])
-            .expect("name")
-            .trim_end()
-            .trim_end_matches('/');
-        let mtime = std::str::from_utf8(&raw[pos + 16..pos + 28])
-            .expect("mtime")
-            .trim();
-        let uid = std::str::from_utf8(&raw[pos + 28..pos + 34])
-            .expect("uid")
-            .trim();
-        let gid = std::str::from_utf8(&raw[pos + 34..pos + 40])
-            .expect("gid")
-            .trim();
-        assert_eq!((mtime, uid, gid), ("0", "0", "0"));
-        let sz: usize = std::str::from_utf8(&raw[pos + 48..pos + 58])
-            .expect("sz")
-            .trim()
-            .parse()
-            .expect("parse sz");
-        let body = &raw[pos + 60..pos + 60 + sz];
-        member_names.push(name.to_string());
-        if name == "debian-binary" {
-            seen_debian_binary = body.to_vec();
-        } else if name == "control.tar.gz" {
-            seen_control = body.to_vec();
-        } else if name == "data.tar.gz" {
-            data_gz = body.to_vec();
-        }
-        pos += 60 + sz + (sz & 1);
-    }
+    let members = parse_test_ar(&before_inplace);
+    let member_names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(
         member_names,
         vec!["debian-binary", "control.tar.gz", "data.tar.gz"]
     );
-    assert_eq!(seen_debian_binary, b"2.0\n");
-    assert_eq!(seen_control, control);
+    assert_eq!(members[0].1, b"2.0\n");
+    assert_eq!(members[1].1, control);
 
-    let mut tar = tar::Archive::new(GzDecoder::new(Cursor::new(data_gz)));
+    let mut tar = tar::Archive::new(GzDecoder::new(Cursor::new(&members[2].1)));
     let mut order = Vec::new();
     let mut suid_mode = 0u32;
     let mut seen_app = Vec::new();
@@ -226,7 +228,6 @@ fn repack_deb_handles_uncompressed_data_tar_trailing_slashes_and_rejects_invalid
     let temp = tempfile::tempdir().expect("temp dir");
     let control = b"control-bytes";
 
-    // Build an uncompressed data.tar and use GNU ar trailing '/' member names.
     let mut tar_builder = tar::Builder::new(Vec::new());
     let mut hdr = tar::Header::new_gnu();
     hdr.set_entry_type(tar::EntryType::Regular);
@@ -238,29 +239,23 @@ fn repack_deb_handles_uncompressed_data_tar_trailing_slashes_and_rejects_invalid
     let plain_tar = tar_builder.into_inner().expect("finish tar");
 
     let plain_deb = temp.path().join("plain.deb");
-    write_test_deb(&plain_deb, control, "data.tar/", &plain_tar);
+    write_test_deb(
+        &plain_deb,
+        "control.tar.gz",
+        control,
+        "data.tar/",
+        &plain_tar,
+    );
     let repacked = temp.path().join("plain_repacked.deb");
     repack_deb(&plain_deb, &repacked).expect("repack uncompressed data.tar");
 
-    // Verify output member was upgraded from data.tar/ to data.tar.gz and decodes cleanly.
-    let raw = std::fs::read(&repacked).expect("read");
-    let mut pos = 8usize;
-    let mut data_gz = None;
-    while pos < raw.len() {
-        let name = std::str::from_utf8(&raw[pos..pos + 16])
-            .expect("name")
-            .trim_end();
-        let sz: usize = std::str::from_utf8(&raw[pos + 48..pos + 58])
-            .expect("sz")
-            .trim()
-            .parse()
-            .expect("parse");
-        if name == "data.tar.gz" {
-            data_gz = Some(raw[pos + 60..pos + 60 + sz].to_vec());
-        }
-        pos += 60 + sz + (sz & 1);
-    }
-    let mut archive = tar::Archive::new(GzDecoder::new(Cursor::new(data_gz.expect("data.tar.gz"))));
+    let members = parse_test_ar(&std::fs::read(&repacked).expect("read"));
+    let data_gz = &members
+        .iter()
+        .find(|(n, _)| n == "data.tar.gz")
+        .expect("data.tar.gz")
+        .1;
+    let mut archive = tar::Archive::new(GzDecoder::new(Cursor::new(data_gz)));
     let mut entries = archive.entries().expect("entries");
     let mut first = entries.next().expect("one entry").expect("entry");
     assert_eq!(
@@ -271,20 +266,23 @@ fn repack_deb_handles_uncompressed_data_tar_trailing_slashes_and_rejects_invalid
     first.read_to_string(&mut text).expect("read");
     assert_eq!(text, "hello");
 
-    // Unsupported data.tar.xz fails cleanly and in-place error leaves input untouched.
+    // Unsupported data.tar.xz fails cleanly and leaves in-place input untouched.
     let xz_deb = temp.path().join("unsupported.deb");
-    write_test_deb(&xz_deb, control, "data.tar.xz", b"fake-xz");
+    write_test_deb(
+        &xz_deb,
+        "control.tar.gz",
+        control,
+        "data.tar.xz",
+        b"fake-xz",
+    );
     let original_xz = std::fs::read(&xz_deb).expect("read xz");
     assert!(matches!(
         repack_deb(&xz_deb, &xz_deb),
         Err(updater_plus::Error::InvalidPackageFormat(ref msg)) if msg.contains("data.tar.xz")
     ));
-    assert_eq!(
-        std::fs::read(&xz_deb).expect("after failed in-place"),
-        original_xz
-    );
+    assert_eq!(std::fs::read(&xz_deb).expect("after"), original_xz);
 
-    // Non-ar input, missing data.tar* member, and truncated ar body all fail explicitly.
+    // Non-ar, missing data.tar*, and truncated ar inputs all fail explicitly.
     let bad_file = temp.path().join("not_ar.deb");
     std::fs::write(&bad_file, b"not-an-ar-archive").expect("write bad");
     assert!(matches!(
