@@ -1,15 +1,21 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::{Compression, GzBuilder};
+use tempfile::SpooledTempFile;
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, DateTime, ZipWriter};
 
-use crate::rsyncable::{RsyncableDeflateWriter, RsyncableGzipWriter};
+use crate::rsyncable::RsyncableGzipWriter;
 
-const ZIP64_LIMIT: u64 = u32::MAX as u64;
+mod raw_zip;
+
+use raw_zip::{RsyncableZipEntry, write_rsyncable_zip_entry};
+
+const RSYNCABLE_ZIP_SPOOL_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const STREAM_COPY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
@@ -30,9 +36,21 @@ pub(crate) fn pack_directory_zip(
     output: &Path,
     rsyncable: bool,
 ) -> updater_plus::Result<()> {
+    pack_directory_zip_with_spool(root, output, rsyncable, RSYNCABLE_ZIP_SPOOL_BYTES)
+}
+
+pub(crate) fn pack_directory_zip_with_spool(
+    root: &Path,
+    output: &Path,
+    rsyncable: bool,
+    spool_bytes: usize,
+) -> updater_plus::Result<()> {
     let entries = collect_directory_entries(root)?;
-    let file = File::create(output)?;
-    let mut writer = ZipWriter::new(file);
+    let out_dir = output_parent(output);
+    let staging = tempfile::Builder::new()
+        .prefix(".pack-zip-stage-")
+        .tempfile_in(out_dir)?;
+    let mut writer = ZipWriter::new(BufWriter::with_capacity(STREAM_COPY_BYTES, staging));
     let base_options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .last_modified_time(DateTime::default());
@@ -59,7 +77,13 @@ pub(crate) fn pack_directory_zip(
                 writer.add_symlink(name, target_str, options)?;
             }
             EntryKind::File if rsyncable => {
-                write_rsyncable_zip_entry(&mut writer, &name, &entry.full, unix_mode)?;
+                let spooled = SpooledTempFile::new_in(spool_bytes, out_dir);
+                let item = RsyncableZipEntry {
+                    name: &name,
+                    src_path: &entry.full,
+                    unix_mode,
+                };
+                write_rsyncable_zip_entry(&mut writer, &item, spooled)?;
             }
             EntryKind::File => {
                 writer.start_file(name, options)?;
@@ -74,7 +98,12 @@ pub(crate) fn pack_directory_zip(
             }
         }
     }
-    writer.finish()?;
+    let mut buffered = writer.finish()?;
+    buffered.flush()?;
+    let staging = buffered
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    staging.persist(output).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -84,23 +113,32 @@ pub(crate) fn pack_directory_targz(
     rsyncable: bool,
 ) -> updater_plus::Result<()> {
     let entries = collect_directory_entries(root)?;
-    let out_file = File::create(output)?;
-    if rsyncable {
-        let gz = RsyncableGzipWriter::new(out_file, Compression::best())?;
+    let out_dir = output_parent(output);
+    let staging = tempfile::Builder::new()
+        .prefix(".pack-targz-stage-")
+        .tempfile_in(out_dir)?;
+    let buffered = BufWriter::with_capacity(STREAM_COPY_BYTES, staging);
+    let mut finished = if rsyncable {
+        let gz = RsyncableGzipWriter::new(buffered, Compression::best())?;
         let mut tar = tar::Builder::new(gz);
         write_deterministic_tar_entries(&mut tar, &entries)?;
         let gz = tar.into_inner()?;
-        gz.finish()?;
+        gz.finish()?
     } else {
         let gz = GzBuilder::new()
             .mtime(0)
             .operating_system(3)
-            .write(out_file, Compression::best());
+            .write(buffered, Compression::best());
         let mut tar = tar::Builder::new(gz);
         write_deterministic_tar_entries(&mut tar, &entries)?;
         let gz = tar.into_inner()?;
-        gz.finish()?;
-    }
+        gz.finish()?
+    };
+    finished.flush()?;
+    let staging = finished
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    staging.persist(output).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -166,92 +204,11 @@ fn write_deterministic_tar_entries<W: Write>(
     Ok(())
 }
 
-fn write_rsyncable_zip_entry<W: Write + std::io::Seek>(
-    writer: &mut ZipWriter<W>,
-    name: &str,
-    src_path: &Path,
-    unix_mode: Option<u32>,
-) -> updater_plus::Result<()> {
-    let mut encoder = RsyncableDeflateWriter::new(Vec::new(), Compression::best());
-    let mut src = File::open(src_path)?;
-    std::io::copy(&mut src, &mut encoder)?;
-    let summary = encoder.finish()?;
-    let single_zip = wrap_raw_deflate_in_single_zip(
-        name,
-        &summary.writer,
-        summary.crc32,
-        summary.uncompressed_len,
-    )?;
-    let mut archive = ZipArchive::new(Cursor::new(single_zip))?;
-    let entry = archive.by_index(0)?;
-    writer.raw_copy_file_touch(entry, DateTime::default(), unix_mode)?;
-    Ok(())
-}
-
-fn wrap_raw_deflate_in_single_zip(
-    name: &str,
-    raw_deflate: &[u8],
-    crc32: u32,
-    uncomp_len: u64,
-) -> updater_plus::Result<Vec<u8>> {
-    let comp_len = raw_deflate.len() as u64;
-    if comp_len >= ZIP64_LIMIT || uncomp_len >= ZIP64_LIMIT {
-        return Err(updater_plus::Error::InvalidPackageFormat(format!(
-            "rsyncable zip entry '{name}' exceeds 4 GiB limit"
-        )));
-    }
-    let name_bytes = name.as_bytes();
-    let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
-        updater_plus::Error::InvalidPackageFormat(format!("zip entry name too long: '{name}'"))
-    })?;
-    let mut out = Vec::with_capacity(98 + name_bytes.len() * 2 + raw_deflate.len());
-    // Local file header (UTF-8 flag 0x0800, method 8 = DEFLATE, DOS date 1980-01-01 = 0x0021).
-    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-    out.extend_from_slice(&20u16.to_le_bytes());
-    out.extend_from_slice(&0x0800u16.to_le_bytes());
-    out.extend_from_slice(&8u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0x0021u16.to_le_bytes());
-    out.extend_from_slice(&crc32.to_le_bytes());
-    out.extend_from_slice(&(comp_len as u32).to_le_bytes());
-    out.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(name_bytes);
-    out.extend_from_slice(raw_deflate);
-
-    let cd_offset = out.len() as u32;
-    // Central directory header.
-    out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-    out.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
-    out.extend_from_slice(&20u16.to_le_bytes());
-    out.extend_from_slice(&0x0800u16.to_le_bytes());
-    out.extend_from_slice(&8u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0x0021u16.to_le_bytes());
-    out.extend_from_slice(&crc32.to_le_bytes());
-    out.extend_from_slice(&(comp_len as u32).to_le_bytes());
-    out.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
-    out.extend_from_slice(&name_len.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(name_bytes);
-
-    let cd_size = (out.len() as u32) - cd_offset;
-    // End of central directory record.
-    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_offset.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    Ok(out)
+pub(crate) fn output_parent(output: &Path) -> &Path {
+    output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn collect_directory_entries(root: &Path) -> std::io::Result<Vec<CollectedEntry>> {

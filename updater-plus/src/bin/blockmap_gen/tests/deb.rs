@@ -5,7 +5,7 @@ use flate2::read::GzDecoder;
 use flate2::{Compression, GzBuilder};
 
 use super::archive::{fastcdc_saved_percent, synthetic_binary_blob};
-use crate::deb::repack_deb;
+use crate::deb::{repack_deb, repack_deb_with_spool};
 
 pub(super) fn write_test_deb(
     path: &Path,
@@ -142,10 +142,18 @@ fn repack_deb_preserves_control_setuid_reorders_hardlinks_and_enables_blockmap_r
 
     let repacked_v1 = temp.path().join("v1_repacked.deb");
     let repacked_v2 = temp.path().join("v2_repacked.deb");
+    let spilled_v2 = temp.path().join("v2_spilled.deb");
     repack_deb(&solid_v1, &repacked_v1).expect("repack v1");
     repack_deb(&solid_v2, &repacked_v2).expect("repack v2");
+    // Force disk spillover (1 KiB spool threshold on a 450 KiB payload) and verify byte parity.
+    repack_deb_with_spool(&solid_v2, &spilled_v2, 1024).expect("repack v2 spilled");
 
     let before_inplace = std::fs::read(&repacked_v2).expect("read v2");
+    assert_eq!(
+        std::fs::read(&spilled_v2).expect("read spilled"),
+        before_inplace,
+        "on-disk spooled repack-deb must match default spool byte-for-byte"
+    );
     repack_deb(&repacked_v2, &repacked_v2).expect("repack in-place");
     assert_eq!(std::fs::read(&repacked_v2).expect("after"), before_inplace);
 
