@@ -98,8 +98,9 @@ pub(super) async fn prepare_differential(
 
     let cache_clone = cache.clone();
     let chunker = remote_blockmap.chunker_config();
+    let current_version = request.current_version.clone();
     let loaded_base = match tokio::task::spawn_blocking(move || {
-        cache_clone.load_base_with_chunker(chunker)
+        cache_clone.load_base_for_version(current_version.as_deref(), chunker)
     })
     .await
     {

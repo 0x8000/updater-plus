@@ -129,6 +129,7 @@ impl Update {
         let downloader =
             DifferentialDownloader::with_provider(Arc::clone(&self.provider), self.cache.clone());
         let request = ProviderDownloadRequest {
+            current_version: Some(self.current_version.clone()),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
             blockmap: self.blockmap.clone(),

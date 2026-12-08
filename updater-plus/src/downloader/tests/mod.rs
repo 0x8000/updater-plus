@@ -14,6 +14,7 @@ use crate::listener::{DownloadEvent, DownloadListener};
 use crate::verifier::VerifyExpectation;
 
 mod auth;
+mod cache_freshness;
 mod differential;
 mod fallback;
 mod hosting;
