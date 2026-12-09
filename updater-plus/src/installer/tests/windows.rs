@@ -175,3 +175,37 @@ fn stages_zstd_compressed_exe_and_msi_installers_in_isolated_root_and_cleans_on_
         0
     );
 }
+
+#[cfg(all(feature = "native-installer", target_os = "windows"))]
+#[test]
+fn builds_launch_arguments_without_consuming_owned_windows_configuration() {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use crate::config::{WindowsConfig, WindowsInstallMode};
+    use crate::installer::InstallContext;
+    use crate::installer::windows::WindowsInstaller;
+
+    let windows = WindowsConfig {
+        install_mode: WindowsInstallMode::Quiet,
+        installer_args: vec!["/D=C:\\FastNet".into()],
+        ..WindowsConfig::default()
+    };
+    let context = InstallContext {
+        app_name: "FastNet".into(),
+        version: "0.2.0".into(),
+        extract_path: "C:\\FastNet".into(),
+        bundle_type: Some("nsis".into()),
+        restart_after_install: true,
+        is_downgrade: false,
+        windows: Some(windows.clone()),
+    };
+    let installer_path = Path::new("C:\\Updates\\setup.exe");
+
+    let (program, arguments) = WindowsInstaller::build_launch_args(installer_path, false, &context)
+        .expect("build Windows installer launch arguments");
+
+    assert_eq!(program, installer_path.as_os_str());
+    assert_eq!(arguments, OsString::from("/S /UPDATE /R /D=C:\\FastNet"));
+    assert_eq!(context.windows, Some(windows));
+}

@@ -129,8 +129,9 @@ class UpdaterPlusPlugin(private val activity: Activity) : Plugin(activity) {
             }
 
             sessionId = packageInstaller.createSession(params)
-            session = packageInstaller.openSession(sessionId)
-            streamApkToSession(session, source, apkSize)
+            val openedSession = packageInstaller.openSession(sessionId)
+            session = openedSession
+            streamApkToSession(openedSession, source, apkSize)
 
             val callbackIntent = Intent(appContext, UpdaterPlusInstallReceiver::class.java).apply {
                 action = "${appContext.packageName}.updaterplus.INSTALL_COMMIT"
@@ -166,16 +167,17 @@ class UpdaterPlusPlugin(private val activity: Activity) : Plugin(activity) {
                 }
             }
 
-            session.commit(pendingIntent.intentSender)
-            runCatching { session.close() }
+            openedSession.commit(pendingIntent.intentSender)
+            runCatching { openedSession.close() }
             session = null
         } catch (error: Exception) {
             if (sessionId != -1) {
                 UpdaterPlusInstallReceiver.removeCallback(sessionId)
             }
-            if (session != null) {
-                runCatching { session.abandon() }
-                runCatching { session.close() }
+            val failedSession = session
+            if (failedSession != null) {
+                runCatching { failedSession.abandon() }
+                runCatching { failedSession.close() }
             } else if (sessionId != -1) {
                 runCatching { packageInstaller.abandonSession(sessionId) }
             }

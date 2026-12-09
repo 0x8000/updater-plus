@@ -27,6 +27,7 @@ jobs:
         with:
           toolchain: 1.95.0
           components: rustfmt
+          targets: x86_64-pc-windows-gnu
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -68,6 +69,10 @@ jobs:
       - name: Cargo test (native installers standalone without engine)
         run: |
           cargo test -p updater-plus --no-default-features --features native-installer
+
+      - name: Check Windows native installers and regression tests
+        run: |
+          cargo check -p updater-plus --target x86_64-pc-windows-gnu --no-default-features --features native-installer --tests
 
       - name: Cargo test (workspace all features)
         run: |
