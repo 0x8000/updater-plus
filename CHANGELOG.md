@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.6.1](https://github.com/0x8000/updater-plus/compare/v0.6.0...v0.6.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cli:** stream deb repacking and rsyncable zip packing in bounded memory ([d76a41e](https://github.com/0x8000/updater-plus/commit/d76a41e0b4d54fda04f915bbede8d5eef787fc8c))
+* **installer:** restore windows and android build compatibility ([1a523e1](https://github.com/0x8000/updater-plus/commit/1a523e15b2de98908c30c299b20e4a45a57a2e0a))
+
 ## [0.6.0](https://github.com/0x8000/updater-plus/compare/v0.5.1...v0.6.0) (2026-12-08)
 
 
