@@ -169,12 +169,12 @@ impl WindowsInstaller {
         ))
     }
 
-    fn build_launch_args(
+    pub(super) fn build_launch_args(
         installer_path: &Path,
         is_msi: bool,
         context: &InstallContext,
     ) -> Result<(OsString, OsString)> {
-        let windows = context.windows.cloned().unwrap_or_default();
+        let windows = context.windows.clone().unwrap_or_default();
 
         if is_msi {
             let system_root = std::env::var("SystemRoot")

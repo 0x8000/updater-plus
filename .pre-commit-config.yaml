@@ -1,4 +1,7 @@
 # See https://pre-commit.com/hooks.html for more hooks
+default_language_version:
+  node: "24.16.0"
+
 # Generated files keep their generator's layout: plugin permission docs/schemas
 # are rewritten by `tauri-plugin` in build.rs, Cargo.lock is managed by Cargo,
 # and CHANGELOG.md is managed by release-please.
