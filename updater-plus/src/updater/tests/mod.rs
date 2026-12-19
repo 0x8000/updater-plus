@@ -252,11 +252,21 @@ async fn chains_first_full_download_into_subsequent_differential_update_with_ele
 
     let update_v3 = updater_v2.check().await.expect("check").expect("update");
     assert_eq!(update_v3.version, "0.3.0");
+    assert_eq!(update_v3.size, Some(v3_art.size));
+    let estimate_v3 = update_v3.estimate().await.expect("estimate v3");
+    assert_eq!(estimate_v3.mode, DownloadMode::Differential);
+    assert_eq!(estimate_v3.total_bytes, Some(v3_art.size));
+    assert!(estimate_v3.saved_percent > 80.0);
     let listener2 = RecordingListener {
         events: Mutex::new(Vec::new()),
     };
     let pkg_v3 = update_v3.download(&listener2).await.expect("download v3");
     assert_eq!(pkg_v3.summary.mode, DownloadMode::Differential);
+    assert_eq!(
+        estimate_v3.download_bytes,
+        Some(pkg_v3.summary.downloaded_bytes)
+    );
+    assert_eq!(estimate_v3.reused_bytes, pkg_v3.summary.reused_bytes);
     assert!(pkg_v3.summary.saved_percent > 80.0);
     assert!(pkg_v3.summary.downloaded_bytes < (v3_bytes.len() as u64) / 5);
     assert_eq!(std::fs::read(&pkg_v3.path).expect("read"), v3_bytes);

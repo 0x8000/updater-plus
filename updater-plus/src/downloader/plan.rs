@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::blockmap::BlockMap;
 use crate::cache::PackageCache;
 use crate::planner::{ByteRange, DownloadPlan, PlanOptions};
@@ -18,6 +20,18 @@ pub(super) struct DifferentialContext {
     pub(super) total_size: u64,
 }
 
+pub(super) enum ResolvedDifferentialPlan {
+    Differential {
+        blockmap: BlockMap,
+        base_path: PathBuf,
+        plan: DownloadPlan,
+    },
+    Fallback {
+        reason: String,
+        blockmap: Option<BlockMap>,
+    },
+}
+
 pub(super) enum PlanResolution {
     Ready(Box<DifferentialContext>),
     Fallback {
@@ -26,29 +40,29 @@ pub(super) enum PlanResolution {
     },
 }
 
-pub(super) async fn prepare_differential(
+pub(super) async fn resolve_differential_plan(
     provider: &dyn UpdateProvider,
     cache: &PackageCache,
     request: &ProviderDownloadRequest,
     session: &dyn DownloadSession,
-) -> Result<PlanResolution> {
+) -> Result<ResolvedDifferentialPlan> {
     let capabilities = session.capabilities();
     if matches!(capabilities.range, RangeCapability::FullOnly) {
-        return Ok(PlanResolution::Fallback {
+        return Ok(ResolvedDifferentialPlan::Fallback {
             reason: "provider does not support range requests".into(),
             blockmap: None,
         });
     }
 
     let Some(blockmap_id) = request.blockmap.as_ref() else {
-        return Ok(PlanResolution::Fallback {
+        return Ok(ResolvedDifferentialPlan::Fallback {
             reason: "release metadata omitted blockmap identifier".into(),
             blockmap: None,
         });
     };
 
     if !cache.has_base() {
-        return Ok(PlanResolution::Fallback {
+        return Ok(ResolvedDifferentialPlan::Fallback {
             reason: "no cached base package available".into(),
             blockmap: None,
         });
@@ -71,7 +85,7 @@ pub(super) async fn prepare_differential(
             return Err(error);
         }
         Err(error) => {
-            return Ok(PlanResolution::Fallback {
+            return Ok(ResolvedDifferentialPlan::Fallback {
                 reason: format!("remote blockmap unavailable: {error}"),
                 blockmap: None,
             });
@@ -80,7 +94,7 @@ pub(super) async fn prepare_differential(
     let remote_blockmap = match BlockMap::from_bytes(&raw_blockmap) {
         Ok(map) => map,
         Err(error) => {
-            return Ok(PlanResolution::Fallback {
+            return Ok(ResolvedDifferentialPlan::Fallback {
                 reason: format!("remote blockmap unavailable: {error}"),
                 blockmap: None,
             });
@@ -90,7 +104,7 @@ pub(super) async fn prepare_differential(
     if let Some(expected_size) = request.expected_size
         && expected_size != remote_blockmap.total_size()
     {
-        return Ok(PlanResolution::Fallback {
+        return Ok(ResolvedDifferentialPlan::Fallback {
             reason: "remote blockmap size disagrees with manifest size".into(),
             blockmap: None,
         });
@@ -106,14 +120,14 @@ pub(super) async fn prepare_differential(
     {
         Ok(base) => base,
         Err(error) => {
-            return Ok(PlanResolution::Fallback {
+            return Ok(ResolvedDifferentialPlan::Fallback {
                 reason: format!("load cached base package panicked: {error}"),
                 blockmap: Some(remote_blockmap),
             });
         }
     };
     let Some(base) = loaded_base else {
-        return Ok(PlanResolution::Fallback {
+        return Ok(ResolvedDifferentialPlan::Fallback {
             reason: "no cached base package available".into(),
             blockmap: Some(remote_blockmap),
         });
@@ -129,7 +143,7 @@ pub(super) async fn prepare_differential(
     ) {
         Ok(plan) => plan,
         Err(error) => {
-            return Ok(PlanResolution::Fallback {
+            return Ok(ResolvedDifferentialPlan::Fallback {
                 reason: format!("differential plan failed: {error}"),
                 blockmap: Some(remote_blockmap),
             });
@@ -137,7 +151,7 @@ pub(super) async fn prepare_differential(
     };
 
     if plan.should_fallback_to_full(request.full_download_threshold) {
-        return Ok(PlanResolution::Fallback {
+        return Ok(ResolvedDifferentialPlan::Fallback {
             reason: format!(
                 "delta requires {:.1}% of full package",
                 (plan.download_bytes as f64 / plan.total_size.max(1) as f64) * 100.0
@@ -146,13 +160,37 @@ pub(super) async fn prepare_differential(
         });
     }
 
+    Ok(ResolvedDifferentialPlan::Differential {
+        blockmap: remote_blockmap,
+        base_path: base.package_path,
+        plan,
+    })
+}
+
+pub(super) async fn prepare_differential(
+    provider: &dyn UpdateProvider,
+    cache: &PackageCache,
+    request: &ProviderDownloadRequest,
+    session: &dyn DownloadSession,
+) -> Result<PlanResolution> {
+    let (remote_blockmap, base_path, plan) =
+        match resolve_differential_plan(provider, cache, request, session).await? {
+            ResolvedDifferentialPlan::Differential {
+                blockmap,
+                base_path,
+                plan,
+            } => (blockmap, base_path, plan),
+            ResolvedDifferentialPlan::Fallback { reason, blockmap } => {
+                return Ok(PlanResolution::Fallback { reason, blockmap });
+            }
+        };
+
     let open_params = DiffSessionOpenParams {
         cache: cache.clone(),
         version: request.version.clone(),
         remote_blockmap: remote_blockmap.clone(),
         expectation: request.verification.clone(),
     };
-    let base_path = base.package_path.clone();
     let plan_clone = plan.clone();
 
     let opened = tokio::task::spawn_blocking(move || {

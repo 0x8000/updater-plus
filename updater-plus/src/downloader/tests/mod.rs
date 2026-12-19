@@ -16,6 +16,7 @@ use crate::verifier::VerifyExpectation;
 mod auth;
 mod cache_freshness;
 mod differential;
+mod estimate;
 mod fallback;
 mod hosting;
 mod retry;

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::planner::DownloadPlan;
+
 /// Transfer mode chosen for an update download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -8,6 +10,54 @@ pub enum DownloadMode {
     Differential,
     /// Downloaded the full package directly.
     Full,
+}
+
+/// Pre-download transfer estimate computed before fetching package bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadEstimate {
+    /// Transfer mode planned for the download (`differential` or `full`).
+    pub mode: DownloadMode,
+    /// Total target package size in bytes, when known from the blockmap or manifest.
+    pub total_bytes: Option<u64>,
+    /// Expected number of bytes to download over the network, when known.
+    pub download_bytes: Option<u64>,
+    /// Bytes planned to be reused locally from the cached base package.
+    pub reused_bytes: u64,
+    /// Percentage of package bytes saved by local block reuse (`0.0..=100.0`).
+    pub saved_percent: f64,
+    /// Number of discrete byte ranges planned for differential mode (`0` for full).
+    pub range_count: usize,
+    /// Diagnostic reason when falling back to a full download.
+    pub fallback_reason: Option<String>,
+}
+
+impl DownloadEstimate {
+    /// Builds a differential transfer estimate from a computed [`DownloadPlan`].
+    pub fn from_plan(plan: &DownloadPlan) -> Self {
+        Self {
+            mode: DownloadMode::Differential,
+            total_bytes: Some(plan.total_size),
+            download_bytes: Some(plan.download_bytes),
+            reused_bytes: plan.reused_bytes,
+            saved_percent: plan.saved_percent(),
+            range_count: plan.range_count(),
+            fallback_reason: None,
+        }
+    }
+
+    /// Builds a full-download transfer estimate with an optional known package size and reason.
+    pub fn full(total_bytes: Option<u64>, fallback_reason: Option<String>) -> Self {
+        Self {
+            mode: DownloadMode::Full,
+            total_bytes,
+            download_bytes: total_bytes,
+            reused_bytes: 0,
+            saved_percent: 0.0,
+            range_count: 0,
+            fallback_reason,
+        }
+    }
 }
 
 /// Transfer metrics recorded after an update download completes.

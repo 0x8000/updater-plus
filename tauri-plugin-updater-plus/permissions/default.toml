@@ -4,6 +4,7 @@
 description = "Default permissions for the updater-plus plugin"
 permissions = [
   "allow-check",
+  "allow-estimate",
   "allow-download",
   "allow-install",
   "allow-download-and-install",

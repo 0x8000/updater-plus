@@ -12,6 +12,16 @@ export interface DownloadSummary {
   fallbackReason?: string | null;
 }
 
+export interface DownloadEstimate {
+  mode: DownloadMode;
+  totalBytes?: number | null;
+  downloadBytes?: number | null;
+  reusedBytes: number;
+  savedPercent: number;
+  rangeCount: number;
+  fallbackReason?: string | null;
+}
+
 export type DownloadEvent =
   | {
       event: 'Started';
@@ -54,6 +64,7 @@ interface UpdateMetadata {
   version: string;
   date?: string | null;
   body?: string | null;
+  size?: number | null;
   rawJson: Record<string, unknown>;
 }
 
@@ -69,6 +80,7 @@ export class Update extends Resource {
   readonly version: string;
   readonly date?: string;
   readonly body?: string;
+  readonly size?: number;
   readonly rawJson: Record<string, unknown>;
   private downloadedPackage?: PackageHandle;
 
@@ -78,7 +90,15 @@ export class Update extends Resource {
     this.version = metadata.version;
     this.date = metadata.date ?? undefined;
     this.body = metadata.body ?? undefined;
+    this.size = metadata.size ?? undefined;
     this.rawJson = metadata.rawJson;
+  }
+
+  async estimate(options?: DownloadOptions): Promise<DownloadEstimate> {
+    return await invoke<DownloadEstimate>('plugin:updater-plus|estimate', {
+      options,
+      rid: this.rid,
+    });
   }
 
   async download(
