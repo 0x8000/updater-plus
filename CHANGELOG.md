@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/0x8000/updater-plus/compare/v0.6.1...v0.7.0) (2026-12-19)
+
+
+### Features
+
+* **updater,plugin:** add pre-download transfer size estimation ([0473eeb](https://github.com/0x8000/updater-plus/commit/0473eeb0677acdebaec86509cb08a59248142065))
+
 ## [0.6.1](https://github.com/0x8000/updater-plus/compare/v0.6.0...v0.6.1) (2026-12-09)
 
 
