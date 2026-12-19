@@ -273,6 +273,7 @@ impl Builder {
             })
             .invoke_handler(tauri::generate_handler![
                 commands::check,
+                commands::estimate,
                 commands::download,
                 commands::install,
                 commands::download_and_install,

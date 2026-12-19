@@ -12,7 +12,7 @@ use crate::cache::PackageCache;
 use crate::config::Config;
 use crate::downloader::{DifferentialDownloader, ProviderDownloadRequest};
 use crate::installer::{InstallContext, UpdateInstaller};
-use crate::listener::{DownloadListener, DownloadSummary};
+use crate::listener::{DownloadEstimate, DownloadListener, DownloadSummary};
 use crate::provider::{ArtifactId, TransferOverrides, UpdateProvider};
 use crate::session::DownloadedPackage;
 use crate::verifier::VerifyExpectation;
@@ -125,11 +125,27 @@ impl Update {
         self
     }
 
+    /// Estimates transfer mode and byte counts before downloading any package data.
+    ///
+    /// Fetches at most the remote `.blockmap` metadata and compares it against the local base
+    /// package without staging files on disk or downloading package bytes.
+    pub async fn estimate(&self) -> Result<DownloadEstimate> {
+        let downloader =
+            DifferentialDownloader::with_provider(Arc::clone(&self.provider), self.cache.clone());
+        let request = self.build_download_request();
+        downloader.estimate_with_provider(&request).await
+    }
+
     /// Downloads (using blockmap delta when possible), verifies, and caches the package on disk.
     pub async fn download<L: DownloadListener>(&self, listener: &L) -> Result<DownloadedPackage> {
         let downloader =
             DifferentialDownloader::with_provider(Arc::clone(&self.provider), self.cache.clone());
-        let request = ProviderDownloadRequest {
+        let request = self.build_download_request();
+        downloader.download_with_provider(&request, listener).await
+    }
+
+    fn build_download_request(&self) -> ProviderDownloadRequest {
+        ProviderDownloadRequest {
             current_version: Some(self.current_version.clone()),
             version: self.version.clone(),
             artifact: self.artifact.clone(),
@@ -147,8 +163,7 @@ impl Update {
             full_download_threshold: self.config.full_download_threshold,
             max_range_gap: self.config.max_range_gap,
             overrides: self.overrides.clone(),
-        };
-        downloader.download_with_provider(&request, listener).await
+        }
     }
 
     /// Installs a previously downloaded and verified package file via the configured [`UpdateInstaller`].

@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::blockmap::BlockMap;
 use crate::cache::PackageCache;
-use crate::listener::{DownloadEvent, DownloadListener};
+use crate::listener::{DownloadEstimate, DownloadEvent, DownloadListener};
 #[cfg(feature = "http")]
 use crate::provider::{ArtifactId, TransferOverrides};
 use crate::provider::{ByteStream, DownloadSession, UpdateProvider};
@@ -23,7 +23,10 @@ mod request;
 mod tests;
 mod transfer;
 
-use plan::{DifferentialContext, PlanResolution, prepare_differential};
+use plan::{
+    DifferentialContext, PlanResolution, ResolvedDifferentialPlan, prepare_differential,
+    resolve_differential_plan,
+};
 use range_loop::{FallbackDetail, RangeLoopOutcome, fetch_ranges_into_session};
 #[cfg(feature = "http")]
 pub use request::DownloadRequest;
@@ -161,6 +164,54 @@ impl DifferentialDownloader {
         .await
     }
 
+    /// Estimates download bytes before transferring any package data.
+    ///
+    /// Fetches at most the remote `.blockmap` metadata and compares it against the local base
+    /// package without staging files on disk or downloading package bytes.
+    pub async fn estimate_with_provider(
+        &self,
+        request: &ProviderDownloadRequest,
+    ) -> Result<DownloadEstimate> {
+        if !request.differential {
+            return Ok(DownloadEstimate::full(
+                request.expected_size,
+                Some("differential updates disabled".into()),
+            ));
+        }
+
+        let session = self
+            .provider
+            .open_session(&request.artifact, &request.overrides)
+            .await?;
+
+        match resolve_differential_plan(
+            self.provider.as_ref(),
+            &self.cache,
+            request,
+            session.as_ref(),
+        )
+        .await?
+        {
+            ResolvedDifferentialPlan::Differential { plan, .. } => {
+                Ok(DownloadEstimate::from_plan(&plan))
+            }
+            ResolvedDifferentialPlan::Fallback { reason, blockmap } => {
+                let total_bytes = blockmap
+                    .as_ref()
+                    .map(BlockMap::total_size)
+                    .or(request.expected_size);
+                Ok(DownloadEstimate::full(total_bytes, Some(reason)))
+            }
+        }
+    }
+
+    /// Convenience method estimating transfer bytes for an HTTP [`DownloadRequest`].
+    #[cfg(feature = "http")]
+    pub async fn estimate(&self, request: &DownloadRequest) -> Result<DownloadEstimate> {
+        let provider_req = Self::provider_request_from_http(request);
+        self.estimate_with_provider(&provider_req).await
+    }
+
     /// Convenience method accepting an HTTP [`DownloadRequest`].
     #[cfg(feature = "http")]
     pub async fn download<L: DownloadListener>(
@@ -168,7 +219,13 @@ impl DifferentialDownloader {
         request: &DownloadRequest,
         listener: &L,
     ) -> Result<DownloadedPackage> {
-        let provider_req = ProviderDownloadRequest {
+        let provider_req = Self::provider_request_from_http(request);
+        self.download_with_provider(&provider_req, listener).await
+    }
+
+    #[cfg(feature = "http")]
+    fn provider_request_from_http(request: &DownloadRequest) -> ProviderDownloadRequest {
+        ProviderDownloadRequest {
             current_version: None,
             version: request.version.clone(),
             artifact: ArtifactId::new(request.artifact_url.as_str()),
@@ -179,8 +236,7 @@ impl DifferentialDownloader {
             full_download_threshold: request.full_download_threshold,
             max_range_gap: None,
             overrides: TransferOverrides::default(),
-        };
-        self.download_with_provider(&provider_req, listener).await
+        }
     }
 
     async fn execute_differential<L: DownloadListener>(

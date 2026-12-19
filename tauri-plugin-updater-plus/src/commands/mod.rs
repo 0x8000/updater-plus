@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{Manager, Resource, ResourceId, Runtime, Webview};
 use thiserror::Error;
-use updater_plus::{DownloadEvent, DownloadListener, DownloadSummary, Error, Update};
+use updater_plus::{
+    DownloadEstimate, DownloadEvent, DownloadListener, DownloadSummary, Error, Update,
+};
 use url::Url;
 
 use crate::UpdaterPlusExt;
@@ -76,6 +78,7 @@ pub(crate) struct UpdateMetadata {
     version: String,
     date: Option<String>,
     body: Option<String>,
+    size: Option<u64>,
     raw_json: serde_json::Value,
 }
 
@@ -161,6 +164,7 @@ pub(crate) async fn check<R: Runtime>(
         version: update.version.clone(),
         date: update.date.clone(),
         body: update.body.clone(),
+        size: update.size,
         raw_json: update.raw_json.clone(),
         rid: webview.resources_table().add(UpdateResource(update)),
     };
@@ -200,6 +204,24 @@ impl DownloadOptions {
         }
         Ok((update, self.restart_after_install))
     }
+}
+
+#[tauri::command]
+pub(crate) async fn estimate<R: Runtime>(
+    webview: Webview<R>,
+    rid: ResourceId,
+    options: Option<DownloadOptions>,
+) -> CommandResult<DownloadEstimate> {
+    let base = webview
+        .resources_table()
+        .get::<UpdateResource>(rid)?
+        .0
+        .clone();
+    let (update, _) = match options {
+        Some(opts) => opts.apply_to(base)?,
+        None => (base, None),
+    };
+    Ok(update.estimate().await?)
 }
 
 #[tauri::command]

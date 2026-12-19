@@ -5,6 +5,7 @@ Default permissions for the updater-plus plugin
 #### This default permission set includes the following:
 
 - `allow-check`
+- `allow-estimate`
 - `allow-download`
 - `allow-install`
 - `allow-download-and-install`
@@ -92,6 +93,32 @@ Enables the download_and_install command without any pre-configured scope.
 <td>
 
 Denies the download_and_install command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`updater-plus:allow-estimate`
+
+</td>
+<td>
+
+Enables the estimate command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`updater-plus:deny-estimate`
+
+</td>
+<td>
+
+Denies the estimate command without any pre-configured scope.
 
 </td>
 </tr>

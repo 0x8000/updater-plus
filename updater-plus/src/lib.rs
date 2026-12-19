@@ -52,7 +52,9 @@ pub use installer::{
     UnsupportedInstaller, UpdateInstaller, WindowsAuthenticodeVerifier,
 };
 #[cfg(feature = "engine")]
-pub use listener::{DownloadEvent, DownloadListener, DownloadMode, DownloadSummary, DummyListener};
+pub use listener::{
+    DownloadEstimate, DownloadEvent, DownloadListener, DownloadMode, DownloadSummary, DummyListener,
+};
 pub use manifest::{ReleaseManifest, ReleasePlatform, ReleasePlatforms};
 #[cfg(feature = "engine")]
 pub use multipart::{ByteRangeParser, ByteRangePart};
