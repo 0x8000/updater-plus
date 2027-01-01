@@ -228,6 +228,12 @@ fn collect_directory_entries(root: &Path) -> std::io::Result<Vec<CollectedEntry>
     Ok(entries)
 }
 
+/// Returns true for macOS Finder / AppleDouble metadata files that break `.app` code signatures.
+fn is_macos_metadata_junk(file_name: &std::ffi::OsStr) -> bool {
+    let bytes = file_name.as_encoded_bytes();
+    bytes == b".DS_Store" || bytes.starts_with(b"._")
+}
+
 fn collect_sorted_entries(
     prefix_base: &Path,
     current: &Path,
@@ -240,6 +246,9 @@ fn collect_sorted_entries(
         .collect();
     children.sort();
     for path in children {
+        if path.file_name().is_some_and(is_macos_metadata_junk) {
+            continue;
+        }
         let file_type = std::fs::symlink_metadata(&path)?.file_type();
         let rel = path
             .strip_prefix(prefix_base)

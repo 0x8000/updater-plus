@@ -80,6 +80,82 @@ fn pack_zip_preserves_app_bundle_root_permissions_and_symlinks() {
 }
 
 #[test]
+fn pack_zip_and_targz_exclude_macos_metadata_junk_but_keep_legitimate_dotfiles() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let app_dir = temp.path().join("MyApp.app");
+    let macos_dir = app_dir.join("Contents/MacOS");
+    let res_dir = app_dir.join("Contents/Resources");
+    let empty_with_junk = app_dir.join("Contents/EmptyWithJunk");
+    std::fs::create_dir_all(&macos_dir).expect("mkdir MacOS");
+    std::fs::create_dir_all(&res_dir).expect("mkdir Resources");
+    std::fs::create_dir_all(&empty_with_junk).expect("mkdir EmptyWithJunk");
+
+    // macOS Finder & AppleDouble junk that must be excluded at every depth.
+    std::fs::write(app_dir.join(".DS_Store"), b"finder-root").expect("write root DS_Store");
+    std::fs::write(app_dir.join("Contents/.DS_Store"), b"finder-contents")
+        .expect("write contents DS_Store");
+    std::fs::write(empty_with_junk.join(".DS_Store"), b"finder-empty")
+        .expect("write empty DS_Store");
+    std::fs::write(macos_dir.join("._MyApp"), b"appledouble-bin").expect("write ._MyApp");
+    std::fs::write(res_dir.join("._data.json"), b"appledouble-res").expect("write ._data.json");
+
+    // Legitimate files and non-junk dotfiles that must be preserved.
+    std::fs::write(macos_dir.join("MyApp"), b"binary-bytes").expect("write MyApp");
+    std::fs::write(res_dir.join(".env.example"), b"FOO=bar\n").expect("write .env.example");
+    std::fs::write(res_dir.join(".keep"), b"").expect("write .keep");
+    std::fs::write(res_dir.join("data.json"), b"{}").expect("write data.json");
+
+    let expected = vec![
+        "MyApp.app/Contents/EmptyWithJunk".to_string(),
+        "MyApp.app/Contents/MacOS/MyApp".to_string(),
+        "MyApp.app/Contents/Resources/.env.example".to_string(),
+        "MyApp.app/Contents/Resources/.keep".to_string(),
+        "MyApp.app/Contents/Resources/data.json".to_string(),
+    ];
+
+    for rsyncable in [false, true] {
+        let zip_path = temp.path().join(format!("MyApp-{rsyncable}.zip"));
+        pack::pack_directory_zip(&app_dir, &zip_path, rsyncable).expect("pack zip");
+        let mut archive =
+            zip::ZipArchive::new(File::open(&zip_path).expect("open zip")).expect("zip archive");
+        let mut names: Vec<String> = (0..archive.len())
+            .map(|i| {
+                archive
+                    .by_index(i)
+                    .expect("zip entry")
+                    .name()
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, expected, "zip (rsyncable={rsyncable}) mismatch");
+    }
+
+    for rsyncable in [false, true] {
+        let targz_path = temp.path().join(format!("MyApp-{rsyncable}.tar.gz"));
+        pack::pack_directory_targz(&app_dir, &targz_path, rsyncable).expect("pack targz");
+        let decoder = flate2::read::GzDecoder::new(File::open(&targz_path).expect("open targz"));
+        let mut archive = tar::Archive::new(decoder);
+        let mut names: Vec<String> = archive
+            .entries()
+            .expect("tar entries")
+            .map(|entry| {
+                entry
+                    .expect("tar entry")
+                    .path()
+                    .expect("tar path")
+                    .to_string_lossy()
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, expected, "targz (rsyncable={rsyncable}) mismatch");
+    }
+}
+
+#[test]
 fn pack_zip_strips_plain_dir_prefix_is_deterministic_and_errors_on_missing_dir() {
     let temp = tempfile::tempdir().expect("temp dir");
     let plain_dir = temp.path().join("payload");
