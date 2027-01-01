@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.0](https://github.com/0x8000/updater-plus/compare/v0.7.0...v0.8.0) (2027-01-01)
+
+
+### Features
+
+* **cli:** add --changing-last static-first ordering and multi-frame seekable pack-tarzst to blockmap-gen ([021a41d](https://github.com/0x8000/updater-plus/commit/021a41d8bdcb059f19b88e5d804bfc22473abda2))
+
+
+### Bug Fixes
+
+* **cli:** exclude .DS_Store and AppleDouble metadata from packed archives ([4284eb5](https://github.com/0x8000/updater-plus/commit/4284eb5578376ff29692bc156c0b92034fe73d05))
+* **installer:** parse commented and universal ad-hoc macos codesign requirements ([e6b79de](https://github.com/0x8000/updater-plus/commit/e6b79de31e52245cd9a69c5272d93f540e93772f))
+
 ## [0.7.0](https://github.com/0x8000/updater-plus/compare/v0.6.1...v0.7.0) (2026-12-19)
 
 
