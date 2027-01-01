@@ -1,124 +1,26 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand, ValueEnum};
-use semver::Version;
+use clap::Parser;
 use time::OffsetDateTime;
 use updater_plus::{
-    BlockMap, ChunkerConfig, DownloadPlan, PlanOperation, PlanOptions, ReleaseManifest,
-    ReleasePlatform, ReleasePlatforms,
+    BlockMap, BlockMapArtifact, ChunkerConfig, DownloadPlan, PlanOperation, PlanOptions,
+    ReleaseManifest, ReleasePlatform, ReleasePlatforms,
 };
-use url::Url;
 
+mod cli;
 mod deb;
 mod pack;
 mod rsyncable;
+mod zstd_rsyncable;
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Parser)]
-#[command(
-    name = "blockmap-gen",
-    version,
-    about = "Generate Electron-compatible v2 blockmaps, manifests, and differential reports"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ManifestFormat {
-    Tauri,
-    Electron,
-}
-
-#[derive(clap::Args)]
-struct ManifestArgs {
-    #[arg(short, long)]
-    input: PathBuf,
-    #[arg(long)]
-    version: Version,
-    #[arg(long)]
-    url: Url,
-    #[arg(long, value_enum, default_value_t = ManifestFormat::Tauri)]
-    format: ManifestFormat,
-    #[arg(long, default_value = "linux-x86_64")]
-    target: String,
-    #[arg(long)]
-    signature: Option<String>,
-    #[arg(long)]
-    notes: Option<String>,
-    #[arg(short, long)]
-    output: PathBuf,
-    #[arg(long)]
-    blockmap_output: Option<PathBuf>,
-    #[arg(long, default_value_t = 16 * 1024)]
-    min_size: usize,
-    #[arg(long, default_value_t = 64 * 1024)]
-    avg_size: usize,
-    #[arg(long, default_value_t = 256 * 1024)]
-    max_size: usize,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Generate a gzipped Electron v2 `.blockmap` for an update artifact.
-    Generate {
-        #[arg(short, long)]
-        input: PathBuf,
-        #[arg(short, long)]
-        output: Option<PathBuf>,
-        #[arg(long, default_value_t = 16 * 1024)]
-        min_size: usize,
-        #[arg(long, default_value_t = 64 * 1024)]
-        avg_size: usize,
-        #[arg(long, default_value_t = 256 * 1024)]
-        max_size: usize,
-    },
-    /// Generate a `.blockmap` and a Tauri `latest.json` or Electron `latest*.yml` manifest.
-    Manifest(Box<ManifestArgs>),
-    /// Compare two `.blockmap` files and print differential download efficiency metrics.
-    Diff {
-        #[arg(long)]
-        old_blockmap: PathBuf,
-        #[arg(long)]
-        new_blockmap: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        max_range_gap: u64,
-        /// Include every coalesced missing byte range in the JSON report for diagnostics.
-        #[arg(long)]
-        ranges: bool,
-    },
-    /// Pack a directory into a deterministic per-entry deflated ZIP for blockmap updates.
-    PackZip {
-        #[arg(short, long)]
-        dir: PathBuf,
-        #[arg(short, long)]
-        output: PathBuf,
-        /// Use content-defined rsyncable DEFLATE inside file entries to localize edits.
-        #[arg(long)]
-        rsyncable: bool,
-    },
-    /// Pack a directory into a deterministic `.tar.gz` (rsyncable gzip by default).
-    PackTargz {
-        #[arg(short, long)]
-        dir: PathBuf,
-        #[arg(short, long)]
-        output: PathBuf,
-        /// Disable rsyncable flush points and emit a standard solid gzip stream.
-        #[arg(long)]
-        solid: bool,
-    },
-    /// Repack a `.deb` archive with deterministic metadata and rsyncable `data.tar.gz`.
-    RepackDeb {
-        #[arg(short, long)]
-        input: PathBuf,
-        #[arg(short, long)]
-        output: PathBuf,
-    },
-}
+pub(crate) use cli::Cli;
+use cli::{Commands, ManifestArgs, ManifestFormat, PackTarzstArgs};
+use pack::{EntryOrder, PackTarzstOptions};
+use zstd_rsyncable::ZstdFrameConfig;
 
 fn main() {
     let cli = Cli::parse();
@@ -129,7 +31,7 @@ fn main() {
 }
 
 impl Cli {
-    fn run(self) -> updater_plus::Result<()> {
+    pub(crate) fn run(self) -> updater_plus::Result<()> {
         match self.command {
             Commands::Generate {
                 input,
@@ -143,10 +45,8 @@ impl Cli {
                     avg_size,
                     max_size,
                 };
-                let artifact = BlockMap::generate_from_path(&input, config)?;
-                let encoded = artifact.blockmap.to_gzip_bytes()?;
-                let out_path = output.unwrap_or_else(|| Self::default_blockmap_path(&input));
-                std::fs::write(&out_path, &encoded)?;
+                let (out_path, artifact, blockmap_len) =
+                    Self::write_blockmap_file(&input, output, config)?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
@@ -155,7 +55,7 @@ impl Cli {
                         "size": artifact.size,
                         "sha512": artifact.sha512,
                         "sha256": artifact.sha256,
-                        "blockmapSize": encoded.len(),
+                        "blockmapSize": blockmap_len,
                         "blockCount": artifact.blockmap.block_count(),
                     }))?
                 );
@@ -177,22 +77,102 @@ impl Cli {
                 dir,
                 output,
                 rsyncable,
+                changing_last,
             } => {
-                pack::pack_directory_zip(&dir, &output, rsyncable)?;
+                pack::pack_directory_zip_ordered(
+                    &dir,
+                    &output,
+                    rsyncable,
+                    Self::entry_order(changing_last),
+                )?;
                 println!("packed {}", output.display());
                 Ok(())
             }
-            Commands::PackTargz { dir, output, solid } => {
-                pack::pack_directory_targz(&dir, &output, !solid)?;
+            Commands::PackTargz {
+                dir,
+                output,
+                solid,
+                changing_last,
+            } => {
+                pack::pack_directory_targz_ordered(
+                    &dir,
+                    &output,
+                    !solid,
+                    Self::entry_order(changing_last),
+                )?;
                 println!("packed {}", output.display());
                 Ok(())
             }
-            Commands::RepackDeb { input, output } => {
-                deb::repack_deb(&input, &output)?;
+            Commands::PackTarzst(args) => Self::run_pack_tarzst(*args),
+            Commands::RepackDeb {
+                input,
+                output,
+                changing_last,
+            } => {
+                deb::repack_deb_ordered(&input, &output, Self::entry_order(changing_last))?;
                 println!("repacked {}", output.display());
                 Ok(())
             }
         }
+    }
+
+    fn entry_order(changing_last: bool) -> EntryOrder {
+        if changing_last {
+            EntryOrder::ChangingLast
+        } else {
+            EntryOrder::Lexicographic
+        }
+    }
+
+    fn run_pack_tarzst(args: PackTarzstArgs) -> updater_plus::Result<()> {
+        let PackTarzstArgs {
+            dir,
+            output,
+            changing_last,
+            solid,
+            blockmap,
+            blockmap_output,
+            min_frame_size,
+            avg_frame_size,
+            max_frame_size,
+        } = args;
+
+        let options = PackTarzstOptions {
+            solid,
+            order: Self::entry_order(changing_last),
+            frame_config: ZstdFrameConfig {
+                min_frame_size,
+                avg_frame_size,
+                max_frame_size,
+            },
+        };
+        pack::pack_directory_tarzst(&dir, &output, options)?;
+
+        if blockmap || blockmap_output.is_some() {
+            let (map_path, _, _) =
+                Self::write_blockmap_file(&output, blockmap_output, ChunkerConfig::default())?;
+            println!(
+                "packed {} and wrote {}",
+                output.display(),
+                map_path.display()
+            );
+        } else {
+            println!("packed {}", output.display());
+        }
+        Ok(())
+    }
+
+    fn write_blockmap_file(
+        input: &Path,
+        output: Option<PathBuf>,
+        config: ChunkerConfig,
+    ) -> updater_plus::Result<(PathBuf, BlockMapArtifact, usize)> {
+        let artifact = BlockMap::generate_from_path(input, config)?;
+        let encoded = artifact.blockmap.to_gzip_bytes()?;
+        let out_path = output.unwrap_or_else(|| Self::default_blockmap_path(input));
+        std::fs::write(&out_path, &encoded)?;
+        let encoded_len = encoded.len();
+        Ok((out_path, artifact, encoded_len))
     }
 
     fn run_manifest(args: ManifestArgs) -> updater_plus::Result<()> {
@@ -215,10 +195,8 @@ impl Cli {
             avg_size,
             max_size,
         };
-        let artifact = BlockMap::generate_from_path(&input, config)?;
-        let encoded = artifact.blockmap.to_gzip_bytes()?;
-        let map_path = blockmap_output.unwrap_or_else(|| Self::default_blockmap_path(&input));
-        std::fs::write(&map_path, &encoded)?;
+        let (map_path, artifact, blockmap_len) =
+            Self::write_blockmap_file(&input, blockmap_output, config)?;
 
         let platform = ReleasePlatform {
             url,
@@ -227,7 +205,7 @@ impl Cli {
             sha256: Some(artifact.sha256),
             size: Some(artifact.size),
             blockmap_url: None,
-            blockmap_size: Some(encoded.len() as u64),
+            blockmap_size: Some(blockmap_len as u64),
         };
         let mut map = HashMap::new();
         map.insert(target.clone(), platform);
@@ -247,7 +225,7 @@ impl Cli {
         Ok(())
     }
 
-    fn build_diff_report(
+    pub(crate) fn build_diff_report(
         old_blockmap: &Path,
         new_blockmap: &Path,
         max_range_gap: u64,

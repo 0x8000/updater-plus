@@ -5,12 +5,12 @@ use flate2::{Compress, Compression, Crc, FlushCompress, Status};
 const MIN_WINDOW: usize = 4 * 1024;
 const AVG_WINDOW: usize = 8 * 1024;
 const MAX_WINDOW: usize = 32 * 1024;
-const GEAR_WARMUP_BYTES: usize = 64;
+pub(crate) const GEAR_WARMUP_BYTES: usize = 64;
 const FAST_SKIP_LEN: usize = MIN_WINDOW - GEAR_WARMUP_BYTES;
 const MASK_STRICT: u64 = ((1u64 << 14) - 1) << (64 - 14);
 const MASK_RELAXED: u64 = ((1u64 << 12) - 1) << (64 - 12);
 
-const GEAR_TABLE: [u64; 256] = build_gear_table();
+pub(crate) const GEAR_TABLE: [u64; 256] = build_gear_table();
 
 const fn build_gear_table() -> [u64; 256] {
     let mut table = [0u64; 256];
@@ -60,6 +60,18 @@ impl<W: Write> RsyncableDeflateWriter<W> {
             fingerprint: 0,
             scratch: vec![0u8; MAX_WINDOW + 1024],
         }
+    }
+
+    pub(crate) fn flush_segment(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            let mut segment = std::mem::take(&mut self.pending);
+            self.fingerprint = 0;
+            let res = self.emit_segment(&segment, FlushCompress::Sync);
+            segment.clear();
+            self.pending = segment;
+            res?;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish(mut self) -> io::Result<DeflateSummary<W>> {
@@ -187,6 +199,10 @@ impl<W: Write> RsyncableGzipWriter<W> {
         Ok(Self {
             inner: RsyncableDeflateWriter::new(writer, level),
         })
+    }
+
+    pub(crate) fn flush_segment(&mut self) -> io::Result<()> {
+        self.inner.flush_segment()
     }
 
     pub(crate) fn finish(self) -> io::Result<W> {

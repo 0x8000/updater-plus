@@ -1,18 +1,20 @@
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::{Compression, GzBuilder};
 use tempfile::SpooledTempFile;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
-use crate::rsyncable::RsyncableGzipWriter;
-
+mod ordering;
 mod raw_zip;
+mod tar_pack;
 
+pub(crate) use ordering::{EntryOrder, EntryTier, classify_entry_tier, compare_changing_last};
 use raw_zip::{RsyncableZipEntry, write_rsyncable_zip_entry};
+#[cfg(test)]
+pub(crate) use tar_pack::pack_directory_targz;
+pub(crate) use tar_pack::{PackTarzstOptions, pack_directory_targz_ordered, pack_directory_tarzst};
 
 const RSYNCABLE_ZIP_SPOOL_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const STREAM_COPY_BYTES: usize = 64 * 1024;
@@ -29,23 +31,51 @@ struct CollectedEntry {
     rel: PathBuf,
     full: PathBuf,
     kind: EntryKind,
+    unix_mode: Option<u32>,
 }
 
+#[cfg(test)]
 pub(crate) fn pack_directory_zip(
     root: &Path,
     output: &Path,
     rsyncable: bool,
 ) -> updater_plus::Result<()> {
-    pack_directory_zip_with_spool(root, output, rsyncable, RSYNCABLE_ZIP_SPOOL_BYTES)
+    pack_directory_zip_ordered(root, output, rsyncable, EntryOrder::Lexicographic)
 }
 
+#[cfg(test)]
 pub(crate) fn pack_directory_zip_with_spool(
     root: &Path,
     output: &Path,
     rsyncable: bool,
     spool_bytes: usize,
 ) -> updater_plus::Result<()> {
-    let entries = collect_directory_entries(root)?;
+    pack_directory_zip_with_options(
+        root,
+        output,
+        rsyncable,
+        EntryOrder::Lexicographic,
+        spool_bytes,
+    )
+}
+
+pub(crate) fn pack_directory_zip_ordered(
+    root: &Path,
+    output: &Path,
+    rsyncable: bool,
+    order: EntryOrder,
+) -> updater_plus::Result<()> {
+    pack_directory_zip_with_options(root, output, rsyncable, order, RSYNCABLE_ZIP_SPOOL_BYTES)
+}
+
+pub(crate) fn pack_directory_zip_with_options(
+    root: &Path,
+    output: &Path,
+    rsyncable: bool,
+    order: EntryOrder,
+    spool_bytes: usize,
+) -> updater_plus::Result<()> {
+    let entries = collect_directory_entries(root, order)?;
     let out_dir = output_parent(output);
     let staging = tempfile::Builder::new()
         .prefix(".pack-zip-stage-")
@@ -58,8 +88,7 @@ pub(crate) fn pack_directory_zip_with_spool(
 
     for entry in entries {
         let name = entry.rel.to_string_lossy().replace('\\', "/");
-        let meta = std::fs::symlink_metadata(&entry.full)?;
-        let unix_mode = entry_unix_mode(&meta);
+        let unix_mode = entry.unix_mode;
         let options = apply_unix_mode(base_options, unix_mode);
 
         match entry.kind {
@@ -107,103 +136,6 @@ pub(crate) fn pack_directory_zip_with_spool(
     Ok(())
 }
 
-pub(crate) fn pack_directory_targz(
-    root: &Path,
-    output: &Path,
-    rsyncable: bool,
-) -> updater_plus::Result<()> {
-    let entries = collect_directory_entries(root)?;
-    let out_dir = output_parent(output);
-    let staging = tempfile::Builder::new()
-        .prefix(".pack-targz-stage-")
-        .tempfile_in(out_dir)?;
-    let buffered = BufWriter::with_capacity(STREAM_COPY_BYTES, staging);
-    let mut finished = if rsyncable {
-        let gz = RsyncableGzipWriter::new(buffered, Compression::best())?;
-        let mut tar = tar::Builder::new(gz);
-        write_deterministic_tar_entries(&mut tar, &entries)?;
-        let gz = tar.into_inner()?;
-        gz.finish()?
-    } else {
-        let gz = GzBuilder::new()
-            .mtime(0)
-            .operating_system(3)
-            .write(buffered, Compression::best());
-        let mut tar = tar::Builder::new(gz);
-        write_deterministic_tar_entries(&mut tar, &entries)?;
-        let gz = tar.into_inner()?;
-        gz.finish()?
-    };
-    finished.flush()?;
-    let staging = finished
-        .into_inner()
-        .map_err(std::io::IntoInnerError::into_error)?;
-    staging.persist(output).map_err(|err| err.error)?;
-    Ok(())
-}
-
-fn write_deterministic_tar_entries<W: Write>(
-    tar: &mut tar::Builder<W>,
-    entries: &[CollectedEntry],
-) -> updater_plus::Result<()> {
-    #[cfg(unix)]
-    let mut seen_inodes: HashMap<(u64, u64), PathBuf> = HashMap::new();
-    #[cfg(not(unix))]
-    let _seen: HashMap<(), PathBuf> = HashMap::new();
-
-    for entry in entries {
-        let meta = std::fs::symlink_metadata(&entry.full)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_mtime(0);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_username("")?;
-        header.set_groupname("")?;
-
-        match entry.kind {
-            EntryKind::EmptyDir => {
-                header.set_entry_type(tar::EntryType::Directory);
-                header.set_mode(entry_unix_mode(&meta).unwrap_or(0o755) & 0o7777);
-                header.set_size(0);
-                tar.append_data(&mut header, &entry.rel, std::io::empty())?;
-            }
-            EntryKind::Symlink => {
-                let target = std::fs::read_link(&entry.full)?;
-                header.set_entry_type(tar::EntryType::Symlink);
-                header.set_mode(0o777);
-                header.set_size(0);
-                tar.append_link(&mut header, &entry.rel, target)?;
-            }
-            EntryKind::File => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let key = (meta.dev(), meta.ino());
-                    if meta.nlink() > 1
-                        && let Some(first_rel) = seen_inodes.get(&key)
-                    {
-                        header.set_entry_type(tar::EntryType::Link);
-                        header.set_mode(meta.mode() & 0o7777);
-                        header.set_size(0);
-                        tar.append_link(&mut header, &entry.rel, first_rel)?;
-                        continue;
-                    }
-                    if meta.nlink() > 1 {
-                        seen_inodes.insert(key, entry.rel.clone());
-                    }
-                }
-                header.set_entry_type(tar::EntryType::Regular);
-                header.set_mode(entry_unix_mode(&meta).unwrap_or(0o644) & 0o7777);
-                header.set_size(meta.len());
-                let mut src = File::open(&entry.full)?;
-                tar.append_data(&mut header, &entry.rel, &mut src)?;
-            }
-        }
-    }
-    tar.finish()?;
-    Ok(())
-}
-
 pub(crate) fn output_parent(output: &Path) -> &Path {
     output
         .parent()
@@ -211,7 +143,10 @@ pub(crate) fn output_parent(output: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn collect_directory_entries(root: &Path) -> std::io::Result<Vec<CollectedEntry>> {
+fn collect_directory_entries(
+    root: &Path,
+    order: EntryOrder,
+) -> std::io::Result<Vec<CollectedEntry>> {
     let prefix_base = if root
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
@@ -224,7 +159,13 @@ fn collect_directory_entries(root: &Path) -> std::io::Result<Vec<CollectedEntry>
     };
     let mut entries = Vec::new();
     collect_sorted_entries(prefix_base, root, &mut entries)?;
-    entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+    entries.sort_by(|a, b| match order {
+        EntryOrder::Lexicographic => a.rel.cmp(&b.rel),
+        EntryOrder::ChangingLast => compare_changing_last(
+            (&a.rel, a.kind == EntryKind::File, a.unix_mode),
+            (&b.rel, b.kind == EntryKind::File, b.unix_mode),
+        ),
+    });
     Ok(entries)
 }
 
@@ -249,7 +190,9 @@ fn collect_sorted_entries(
         if path.file_name().is_some_and(is_macos_metadata_junk) {
             continue;
         }
-        let file_type = std::fs::symlink_metadata(&path)?.file_type();
+        let meta = std::fs::symlink_metadata(&path)?;
+        let file_type = meta.file_type();
+        let unix_mode = entry_unix_mode(&meta);
         let rel = path
             .strip_prefix(prefix_base)
             .unwrap_or(&path)
@@ -262,6 +205,7 @@ fn collect_sorted_entries(
                     rel,
                     full: path,
                     kind: EntryKind::EmptyDir,
+                    unix_mode,
                 });
             }
         } else if file_type.is_symlink() {
@@ -269,12 +213,14 @@ fn collect_sorted_entries(
                 rel,
                 full: path,
                 kind: EntryKind::Symlink,
+                unix_mode,
             });
         } else if file_type.is_file() {
             out.push(CollectedEntry {
                 rel,
                 full: path,
                 kind: EntryKind::File,
+                unix_mode,
             });
         }
     }
