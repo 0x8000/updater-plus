@@ -35,11 +35,14 @@ impl MacosCodeSignVerifier {
             format!("{stdout}\n{stderr}")
         };
 
-        // Matches `codesign -d -r -` designated requirement output lines:
+        // Matches `codesign -d -r -` designated requirement output lines, including the
+        // leading `# ` prefix emitted for implicit/synthesized requirements on ad-hoc and
+        // Apple Silicon linker-signed binaries:
         // - `designated => identifier "com.example.app" and anchor apple generic and certificate leaf[subject.OU] = TEAM123`
-        // - `designated => cdhash H"0123456789abcdef0123456789abcdef01234567"`
+        // - `# designated => cdhash H"0123456789abcdef0123456789abcdef01234567"`
+        // - `# designated => cdhash H"0123..." or cdhash H"4567..."` (universal binary)
         let Some((_, requirement)) = regex_captures!(
-            r"(?m)^designated[ \t]*=>[ \t]*(\S[^\r\n]*?)[ \t]*\r?$",
+            r"(?m)^(?:#[ \t]*)?designated[ \t]*=>[ \t]*(\S[^\r\n]*?)[ \t]*\r?$",
             &combined
         ) else {
             return Err(Error::Signature(format!(
@@ -48,9 +51,14 @@ impl MacosCodeSignVerifier {
             )));
         };
 
-        // Matches bare ad-hoc macOS codesign requirement bound only to the old binary's cdhash:
+        // Matches bare ad-hoc macOS codesign requirements bound only to cdhash(es) (single-arch
+        // or `or`-joined universal slices):
         // - `cdhash H"0123456789abcdef0123456789abcdef01234567"`
-        if regex_is_match!(r#"^cdhash[ \t]+H"[0-9a-fA-F]+"$"#, requirement) {
+        // - `cdhash H"0123..." or cdhash H"4567..."`
+        if regex_is_match!(
+            r#"^cdhash[ \t]+H"[0-9a-fA-F]+"(?:[ \t]+or[ \t]+cdhash[ \t]+H"[0-9a-fA-F]+")*$"#,
+            requirement
+        ) {
             return Ok(MacosSigningRequirement::AdHoc);
         }
 
