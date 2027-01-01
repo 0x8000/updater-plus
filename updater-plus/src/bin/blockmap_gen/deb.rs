@@ -7,7 +7,9 @@ use flate2::read::MultiGzDecoder;
 use tempfile::SpooledTempFile;
 use updater_plus::zstd_stream::MultiFrameZstdDecoder;
 
-use crate::pack::output_parent;
+use crate::pack::{
+    EntryOrder, EntryTier, classify_entry_tier, compare_changing_last, output_parent,
+};
 use crate::rsyncable::RsyncableGzipWriter;
 
 #[derive(Clone, Copy)]
@@ -41,13 +43,32 @@ struct TarRecord {
 
 /// Repacks a `.deb` archive with deterministic `ar` / GNU `tar` metadata and an rsyncable
 /// `data.tar.gz` payload for high `.blockmap` differential reuse in bounded memory.
+#[cfg(test)]
 pub(crate) fn repack_deb(input: &Path, output: &Path) -> updater_plus::Result<()> {
-    repack_deb_with_spool(input, output, DEB_SPOOL_MEMORY_BYTES)
+    repack_deb_ordered(input, output, EntryOrder::Lexicographic)
 }
 
+#[cfg(test)]
 pub(crate) fn repack_deb_with_spool(
     input: &Path,
     output: &Path,
+    spool_bytes: usize,
+) -> updater_plus::Result<()> {
+    repack_deb_with_options(input, output, EntryOrder::Lexicographic, spool_bytes)
+}
+
+pub(crate) fn repack_deb_ordered(
+    input: &Path,
+    output: &Path,
+    order: EntryOrder,
+) -> updater_plus::Result<()> {
+    repack_deb_with_options(input, output, order, DEB_SPOOL_MEMORY_BYTES)
+}
+
+pub(crate) fn repack_deb_with_options(
+    input: &Path,
+    output: &Path,
+    order: EntryOrder,
     spool_bytes: usize,
 ) -> updater_plus::Result<()> {
     let mut in_file = File::open(input)?;
@@ -66,7 +87,7 @@ pub(crate) fn repack_deb_with_spool(
             let member_reader =
                 BufReader::with_capacity(STREAM_BUFFER_BYTES, (&mut in_file).take(span.size));
             let (mut repacked_data, repacked_len) =
-                repack_data_tar_stream(member_reader, compression, out_dir, spool_bytes)?;
+                repack_data_tar_stream(member_reader, compression, order, out_dir, spool_bytes)?;
             write_ar_member_header(&mut out_writer, "data.tar.gz", repacked_len)?;
             std::io::copy(&mut repacked_data, &mut out_writer)?;
             if repacked_len % 2 == 1 {
@@ -97,6 +118,7 @@ pub(crate) fn repack_deb_with_spool(
 fn repack_data_tar_stream<R: Read>(
     raw_reader: R,
     compression: DebDataCompression,
+    order: EntryOrder,
     spool_dir: &Path,
     spool_bytes: usize,
 ) -> updater_plus::Result<(SpooledTempFile, u64)> {
@@ -116,15 +138,33 @@ fn repack_data_tar_stream<R: Read>(
     records.sort_by(|a, b| {
         let a_is_link = a.entry_type.is_hard_link();
         let b_is_link = b.entry_type.is_hard_link();
-        a_is_link.cmp(&b_is_link).then_with(|| a.path.cmp(&b.path))
+        a_is_link.cmp(&b_is_link).then_with(|| match order {
+            EntryOrder::Lexicographic => a.path.cmp(&b.path),
+            EntryOrder::ChangingLast => compare_changing_last(
+                (&a.path, a.entry_type.is_file(), Some(a.mode)),
+                (&b.path, b.entry_type.is_file(), Some(b.mode)),
+            ),
+        })
     });
 
     let repacked_spool = SpooledTempFile::new_in(spool_bytes, spool_dir);
     let buffered_out = BufWriter::with_capacity(STREAM_BUFFER_BYTES, repacked_spool);
     let gz = RsyncableGzipWriter::new(buffered_out, Compression::best())?;
     let mut builder = tar::Builder::new(gz);
+    let mut prev_tier: Option<EntryTier> = None;
 
     for record in records {
+        if order == EntryOrder::ChangingLast && !record.entry_type.is_hard_link() {
+            let tier =
+                classify_entry_tier(&record.path, record.entry_type.is_file(), Some(record.mode));
+            if let Some(prev) = prev_tier
+                && tier != prev
+            {
+                builder.get_mut().flush_segment()?;
+            }
+            prev_tier = Some(tier);
+        }
+
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(record.entry_type);
         header.set_mode(record.mode & 0o7777);
