@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.8.1](https://github.com/0x8000/updater-plus/compare/v0.8.0...v0.8.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **installer,plugin:** enforce linux cumulative archive bounds, target cfg gates, and guard-clause style ([794c25a](https://github.com/0x8000/updater-plus/commit/794c25ab8edb5274c97077fff710d7fe6074bdad))
+* **security,installer,blockmap:** harden archive extraction, macOS bundle validation, blockmap bounds, and range downloads ([90db9d4](https://github.com/0x8000/updater-plus/commit/90db9d496f8ff4efb713bef1bbfc847e9fddc928))
+
 ## [0.8.0](https://github.com/0x8000/updater-plus/compare/v0.7.0...v0.8.0) (2027-01-01)
 
 
