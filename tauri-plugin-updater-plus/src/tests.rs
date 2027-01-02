@@ -1,22 +1,26 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "http")]
 use tauri::Resource;
-use updater_plus::{
-    ArtifactId, Config, Error, PackageCache, ReleaseManifest, ResolvedRelease, Update,
-    UpdaterBuilder,
-};
-use url::Url;
+#[cfg(feature = "http")]
+use updater_plus::{ArtifactId, Config, ReleaseManifest, ResolvedRelease, Update, UpdaterBuilder};
+use updater_plus::{Error, PackageCache};
 
+use super::commands::CommandError;
+#[cfg(feature = "http")]
+use super::commands::DownloadOptions;
+#[cfg(feature = "http")]
+use super::commands::state::UpdateResource;
 use super::commands::state::{
-    DownloadedPackageResource, UpdateResource, parse_proxy_url, stage_isolated_package,
-    validate_target_override, validate_timeout_ms,
+    DownloadedPackageResource, parse_proxy_url, stage_isolated_package, validate_target_override,
+    validate_timeout_ms,
 };
-use super::commands::{CommandError, DownloadOptions};
 use super::{cleanup_android_redundant_cache, cleanup_stale_pending_installs};
 
+#[cfg(feature = "http")]
 fn parse_version(ver: &str) -> ReleaseManifest {
-    let base = Url::parse("http://localhost/").expect("localhost url");
+    let base = url::Url::parse("http://localhost/").expect("localhost url");
     let body = format!(r#"{{"version":"{ver}","url":"http://localhost/pkg"}}"#);
     ReleaseManifest::parse(&body, &base).expect("parse manifest")
 }
@@ -27,7 +31,7 @@ fn build_test_update(temp: &tempfile::TempDir) -> Update {
     let current = parse_version("1.0.0").version;
     let next = parse_version("2.0.0").version;
     let cfg = Config {
-        endpoints: vec![Url::parse("http://localhost/latest.json").expect("endpoint")],
+        endpoints: vec![url::Url::parse("http://localhost/latest.json").expect("endpoint")],
         ..Config::default()
     };
     let updater = UpdaterBuilder::new("test-app".into(), current, temp.path().join("app"), cache)

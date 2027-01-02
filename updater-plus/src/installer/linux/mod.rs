@@ -123,30 +123,40 @@ impl LinuxInstaller {
         target_path: &Path,
         format: &str,
     ) -> Result<()> {
+        Self::extract_appimage_from_tar_bounded(reader, target_path, format, ArchiveLimits::DEFAULT)
+    }
+
+    pub(crate) fn extract_appimage_from_tar_bounded<R: Read>(
+        reader: R,
+        target_path: &Path,
+        format: &str,
+        limits: ArchiveLimits,
+    ) -> Result<()> {
         let mut archive = tar::Archive::new(reader);
         let mut seen = 0usize;
+        let mut total_bytes = 0u64;
         for entry in archive.entries()? {
             let mut entry = entry?;
             seen += 1;
-            if seen > ArchiveLimits::DEFAULT.max_entries {
+            if seen > limits.max_entries {
                 return Err(Error::InvalidPackageFormat(format!(
                     "{format} archive exceeds maximum entry limit"
                 )));
             }
             let rel = validate_relative_archive_path(&entry.path()?)?;
+            let remaining = limits.max_total_bytes.saturating_sub(total_bytes);
+            let file_cap = limits.max_single_file_bytes.min(remaining);
             let is_appimage_file = entry.header().entry_type().is_file()
                 && rel
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"));
             if is_appimage_file {
                 let mut out = File::create(target_path)?;
-                copy_bounded(
-                    &mut entry,
-                    &mut out,
-                    ArchiveLimits::DEFAULT.max_single_file_bytes,
-                )?;
+                copy_bounded(&mut entry, &mut out, file_cap)?;
                 return Ok(());
             }
+            let skipped = copy_bounded(&mut entry, &mut std::io::sink(), file_cap)?;
+            total_bytes = total_bytes.saturating_add(skipped);
         }
         Err(Error::InvalidPackageFormat(format!(
             "AppImage binary not found in {format} archive"
@@ -154,13 +164,15 @@ impl LinuxInstaller {
     }
 
     fn extract_appimage_from_zip(archive_path: &Path, target_path: &Path) -> Result<()> {
+        let limits = ArchiveLimits::DEFAULT;
         let file = File::open(archive_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
-        if archive.len() > ArchiveLimits::DEFAULT.max_entries {
+        if archive.len() > limits.max_entries {
             return Err(Error::InvalidPackageFormat(
                 "zip archive exceeds maximum entry limit".into(),
             ));
         }
+        let file_cap = limits.max_single_file_bytes.min(limits.max_total_bytes);
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index)?;
             if entry.is_symlink() {
@@ -173,11 +185,7 @@ impl LinuxInstaller {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"));
             if is_appimage_file {
                 let mut out = File::create(target_path)?;
-                copy_bounded(
-                    &mut entry,
-                    &mut out,
-                    ArchiveLimits::DEFAULT.max_single_file_bytes,
-                )?;
+                copy_bounded(&mut entry, &mut out, file_cap)?;
                 return Ok(());
             }
         }
