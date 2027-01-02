@@ -58,7 +58,7 @@ pub(crate) fn pack_directory_targz_ordered(
     rsyncable: bool,
     order: EntryOrder,
 ) -> updater_plus::Result<()> {
-    let entries = collect_directory_entries(root, order)?;
+    let entries = collect_directory_entries(root, order, Some(output))?;
     let out_dir = output_parent(output);
     let staging = tempfile::Builder::new()
         .prefix(".pack-targz-stage-")
@@ -94,7 +94,7 @@ pub(crate) fn pack_directory_tarzst(
     options: PackTarzstOptions,
 ) -> updater_plus::Result<()> {
     options.frame_config.validate()?;
-    let entries = collect_directory_entries(root, options.order)?;
+    let entries = collect_directory_entries(root, options.order, Some(output))?;
     let out_dir = output_parent(output);
     let staging = tempfile::Builder::new()
         .prefix(".pack-tarzst-stage-")

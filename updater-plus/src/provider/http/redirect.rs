@@ -36,6 +36,8 @@ pub(crate) async fn execute_with_manual_redirects(
     let mut current_url = params.initial_req.url;
     let mut hops = 0usize;
 
+    ensure_http_scheme(&current_url, false)?;
+
     loop {
         let is_cross_origin = params.original_url.origin() != current_url.origin();
         let mut hop_headers = base_headers.clone();
@@ -58,6 +60,7 @@ pub(crate) async fn execute_with_manual_redirects(
         for authorizer in &inner.authorizers {
             authorizer.authorize(&ctx, &mut hop_req).await?;
         }
+        ensure_http_scheme(&hop_req.url, hops > 0)?;
 
         let mut req_builder = client
             .request(hop_req.method, hop_req.url.clone())
@@ -80,7 +83,9 @@ pub(crate) async fn execute_with_manual_redirects(
                     redact_url(&params.original_url)
                 )));
             }
-            current_url = current_url.join(location)?;
+            let next_url = current_url.join(location)?;
+            ensure_http_scheme(&next_url, true)?;
+            current_url = next_url;
             hops += 1;
             continue;
         }
@@ -90,6 +95,23 @@ pub(crate) async fn execute_with_manual_redirects(
             redirect_hops: hops,
             response,
         });
+    }
+}
+
+pub(crate) fn ensure_http_scheme(url: &Url, is_redirect: bool) -> Result<()> {
+    if matches!(url.scheme(), "http" | "https") {
+        return Ok(());
+    }
+    if is_redirect {
+        Err(Error::DifferentialTransfer(format!(
+            "HTTP redirect targeted disallowed URL scheme '{}'",
+            url.scheme()
+        )))
+    } else {
+        Err(Error::InvalidConfig(format!(
+            "HTTP request requires http or https URL scheme, got '{}'",
+            url.scheme()
+        )))
     }
 }
 

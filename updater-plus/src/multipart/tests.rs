@@ -12,6 +12,10 @@ fn parses_content_type_boundary_and_content_range() {
         Some("quoted-boundary".into())
     );
     assert_eq!(
+        ByteRangeParser::extract_boundary(r#"multipart/byteranges; boundary="   ""#),
+        None
+    );
+    assert_eq!(
         ByteRangeParser::extract_boundary("application/octet-stream"),
         None
     );
@@ -19,6 +23,10 @@ fn parses_content_type_boundary_and_content_range() {
     assert_eq!(
         ByteRangeParser::parse_content_range("bytes 10-25/100").expect("valid range"),
         (10, 25)
+    );
+    assert_eq!(
+        ByteRangeParser::parse_content_range("bytes 0-99/100").expect("exact end"),
+        (0, 99)
     );
     assert_eq!(
         ByteRangeParser::parse_content_range("bytes 0-0/*").expect("wildcard total"),
@@ -29,6 +37,14 @@ fn parses_content_type_boundary_and_content_range() {
         Err(Error::DifferentialTransfer(ref msg)) if msg.contains("end precedes start")
     ));
     assert!(matches!(
+        ByteRangeParser::parse_content_range("bytes 10-100/100"),
+        Err(Error::DifferentialTransfer(ref msg)) if msg.contains("exceeds or equals complete length")
+    ));
+    assert!(matches!(
+        ByteRangeParser::parse_content_range("bytes 0-0/0"),
+        Err(Error::DifferentialTransfer(ref msg)) if msg.contains("exceeds or equals complete length")
+    ));
+    assert!(matches!(
         ByteRangeParser::parse_content_range("items 0-5/10"),
         Err(Error::DifferentialTransfer(ref msg)) if msg.contains("invalid Content-Range")
     ));
@@ -37,6 +53,9 @@ fn parses_content_type_boundary_and_content_range() {
 #[test]
 fn parses_multipart_byteranges_including_embedded_boundary_tokens_and_lf_framing() {
     let mut body = Vec::new();
+    // Preamble containing an inline `--BND` substring (not at start of line) and a longer
+    // `--BND_OTHER` token must be skipped in favor of the actual `--BND\r\n` boundary line.
+    body.extend_from_slice(b"preamble inline --BND\r\n--BND_OTHER\r\n");
     body.extend_from_slice(
         b"--BND\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-9/100\r\n\r\n",
     );
@@ -67,6 +86,10 @@ fn parses_multipart_byteranges_including_embedded_boundary_tokens_and_lf_framing
 #[test]
 fn rejects_malformed_truncated_or_overflowing_multipart_payloads() {
     assert!(matches!(
+        ByteRangeParser::parse_multipart(b"--BND--\r\n", "   "),
+        Err(Error::DifferentialTransfer(ref msg)) if msg.contains("empty")
+    ));
+    assert!(matches!(
         ByteRangeParser::parse_multipart(b"no boundary here", "BND"),
         Err(Error::DifferentialTransfer(ref msg)) if msg.contains("missing opening boundary")
     ));
@@ -94,6 +117,21 @@ fn rejects_malformed_truncated_or_overflowing_multipart_payloads() {
             "BND"
         ),
         Err(Error::DifferentialTransfer(ref msg)) if msg.contains("missing closing boundary")
+    ));
+    // Extra unannounced bytes between part payload end and next boundary must be rejected.
+    assert!(matches!(
+        ByteRangeParser::parse_multipart(
+            b"--BND\r\nContent-Range: bytes 0-2/100\r\n\r\nabcEXTRA\r\n--BND--\r\n",
+            "BND"
+        ),
+        Err(Error::DifferentialTransfer(ref msg)) if msg.contains("missing closing boundary")
+    ));
+    assert!(matches!(
+        ByteRangeParser::parse_multipart(
+            b"--BND\r\nContent-Range: bytes 0-2/100\r\n\r\nabc\r\n--BND--EXTRA",
+            "BND"
+        ),
+        Err(Error::DifferentialTransfer(ref msg)) if msg.contains("closing")
     ));
     let overflow_body = format!(
         "--BND\r\nContent-Range: bytes 0-{}/100\r\n\r\nabc\r\n--BND--\r\n",

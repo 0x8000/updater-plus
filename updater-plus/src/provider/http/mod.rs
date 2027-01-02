@@ -5,7 +5,7 @@ mod builder;
 mod downloader;
 mod github;
 mod middleware;
-mod redirect;
+pub(crate) mod redirect;
 mod session;
 mod sigv4;
 mod static_http;

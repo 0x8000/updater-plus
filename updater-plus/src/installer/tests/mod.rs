@@ -21,6 +21,8 @@ use super::{DesktopInstaller, InstallContext, PlatformInstaller, UpdateInstaller
 #[cfg(all(feature = "native-installer", target_os = "linux"))]
 use crate::Error;
 
+#[cfg(feature = "native-installer")]
+mod archive_guard;
 mod authenticode;
 mod codesign;
 mod linux;

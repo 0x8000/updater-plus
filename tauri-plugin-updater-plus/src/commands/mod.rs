@@ -1,20 +1,25 @@
-use std::path::Path;
 #[cfg(feature = "http")]
 use std::str::FromStr;
-use std::time::Duration;
+use std::sync::Arc;
 
 #[cfg(feature = "http")]
 use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::{Manager, Resource, ResourceId, Runtime, Webview};
+use tauri::{Manager, ResourceId, Runtime, Webview};
 use thiserror::Error;
 use updater_plus::{
     DownloadEstimate, DownloadEvent, DownloadListener, DownloadSummary, Error, Update,
 };
-use url::Url;
 
 use crate::UpdaterPlusExt;
+
+pub(crate) mod state;
+
+use state::{
+    DownloadedPackageResource, UpdateResource, parse_proxy_url, stage_isolated_package,
+    validate_target_override, validate_timeout_ms,
+};
 
 #[derive(Debug, Error)]
 pub(crate) enum CommandError {
@@ -90,37 +95,16 @@ pub(crate) struct DownloadResult {
     summary: DownloadSummary,
 }
 
-struct UpdateResource(Update);
-impl Resource for UpdateResource {}
-
-struct DownloadedPackageResource {
-    staged_path: tempfile::TempPath,
-    restart_after_install: Option<bool>,
-}
-impl Resource for DownloadedPackageResource {}
-
-fn stage_isolated_package(source_path: &Path) -> updater_plus::Result<tempfile::TempPath> {
-    let parent = source_path.parent().ok_or_else(|| {
-        Error::Install("cannot determine parent directory of downloaded package".into())
-    })?;
-    let staged = tempfile::Builder::new()
-        .prefix(".pending-install-")
-        .tempfile_in(parent)?
-        .into_temp_path();
-    let _ = std::fs::remove_file(&staged);
-    if std::fs::hard_link(source_path, &staged).is_err() {
-        std::fs::copy(source_path, &staged)?;
-    }
-    Ok(staged)
-}
-
 struct ChannelListener {
     channel: Channel<DownloadEvent>,
+    resource: Arc<UpdateResource>,
 }
 
 impl DownloadListener for ChannelListener {
     fn on_event(&self, event: DownloadEvent) {
-        let _ = self.channel.send(event);
+        if self.channel.send(event).is_err() {
+            self.resource.cancel();
+        }
     }
 }
 
@@ -144,13 +128,13 @@ pub(crate) async fn check<R: Runtime>(
             }
         }
         if let Some(timeout_ms) = opts.timeout {
-            builder = builder.timeout(Duration::from_millis(timeout_ms));
+            builder = builder.timeout(validate_timeout_ms(timeout_ms)?);
         }
         if let Some(proxy) = opts.proxy {
-            builder = builder.proxy(Url::parse(&proxy).map_err(Error::from)?);
+            builder = builder.proxy(parse_proxy_url(&proxy)?);
         }
         if let Some(target) = opts.target {
-            builder = builder.target(target);
+            builder = builder.target(validate_target_override(&target)?);
         }
     }
 
@@ -166,13 +150,16 @@ pub(crate) async fn check<R: Runtime>(
         body: update.body.clone(),
         size: update.size,
         raw_json: update.raw_json.clone(),
-        rid: webview.resources_table().add(UpdateResource(update)),
+        rid: webview.resources_table().add(UpdateResource::new(update)),
     };
     Ok(Some(metadata))
 }
 
 impl DownloadOptions {
-    fn apply_to(self, mut update: Update) -> updater_plus::Result<(Update, Option<bool>)> {
+    pub(crate) fn apply_to(
+        self,
+        mut update: Update,
+    ) -> updater_plus::Result<(Update, Option<bool>)> {
         if let Some(headers) = self.headers {
             for (key, value) in headers {
                 #[cfg(feature = "http")]
@@ -197,7 +184,7 @@ impl DownloadOptions {
             }
         }
         if let Some(timeout_ms) = self.timeout {
-            update = update.with_timeout(Duration::from_millis(timeout_ms));
+            update = update.with_timeout(validate_timeout_ms(timeout_ms)?);
         }
         if let Some(restart) = self.restart_after_install {
             update = update.restart_after_install(restart);
@@ -212,16 +199,14 @@ pub(crate) async fn estimate<R: Runtime>(
     rid: ResourceId,
     options: Option<DownloadOptions>,
 ) -> CommandResult<DownloadEstimate> {
-    let base = webview
-        .resources_table()
-        .get::<UpdateResource>(rid)?
-        .0
-        .clone();
+    let resource = webview.resources_table().get::<UpdateResource>(rid)?;
+    resource.ensure_active()?;
+    let base = resource.update().clone();
     let (update, _) = match options {
         Some(opts) => opts.apply_to(base)?,
         None => (base, None),
     };
-    Ok(update.estimate().await?)
+    Ok(resource.run_cancellable(update.estimate()).await?)
 }
 
 #[tauri::command]
@@ -231,25 +216,34 @@ pub(crate) async fn download<R: Runtime>(
     on_event: Channel<DownloadEvent>,
     options: Option<DownloadOptions>,
 ) -> CommandResult<DownloadResult> {
-    let base = webview
-        .resources_table()
-        .get::<UpdateResource>(rid)?
-        .0
-        .clone();
+    let resource = webview.resources_table().get::<UpdateResource>(rid)?;
+    resource.ensure_active()?;
+    let base = resource.update().clone();
     let (update, restart_override) = match options {
         Some(opts) => opts.apply_to(base)?,
         None => (base, None),
     };
-    let listener = ChannelListener { channel: on_event };
-    let downloaded = update.download(&listener).await?;
+    let listener = ChannelListener {
+        channel: on_event,
+        resource: Arc::clone(&resource),
+    };
+    let downloaded = resource.run_cancellable(update.download(&listener)).await?;
+    resource.ensure_active()?;
+
     let downloaded_path = downloaded.path;
-    let staged_path = tokio::task::spawn_blocking(move || stage_isolated_package(&downloaded_path))
-        .await
-        .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))??;
-    let pkg_rid = webview.resources_table().add(DownloadedPackageResource {
-        staged_path,
-        restart_after_install: restart_override,
-    });
+    let (stage_dir, staged_path) =
+        tokio::task::spawn_blocking(move || stage_isolated_package(&downloaded_path))
+            .await
+            .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))??;
+    resource.ensure_active()?;
+
+    let pkg_rid = webview
+        .resources_table()
+        .add(DownloadedPackageResource::new(
+            stage_dir,
+            staged_path,
+            restart_override,
+        ));
     Ok(DownloadResult {
         rid: pkg_rid,
         summary: downloaded.summary,
@@ -263,27 +257,33 @@ pub(crate) async fn install<R: Runtime>(
     package_rid: ResourceId,
     options: Option<InstallOptions>,
 ) -> CommandResult<()> {
-    let mut update = webview
+    let update_resource = webview
         .resources_table()
-        .get::<UpdateResource>(update_rid)?
-        .0
-        .clone();
+        .get::<UpdateResource>(update_rid)?;
+    update_resource.ensure_active()?;
+    let mut update = update_resource.update().clone();
+
     let package = webview
         .resources_table()
         .get::<DownloadedPackageResource>(package_rid)?;
+    let mut install_guard = package.begin_install()?;
+
     let restart_choice = options
         .and_then(|o| o.restart_after_install)
         .or(package.restart_after_install);
     if let Some(restart) = restart_choice {
         update = update.restart_after_install(restart);
     }
-    let package_path = package.staged_path.to_path_buf();
+    let package_path = package.staged_path.clone();
+    let keep_package = Arc::clone(&package);
     tokio::task::spawn_blocking(move || {
-        let _keep_alive = package;
+        let _keep_alive = keep_package;
         update.install_file(&package_path)
     })
     .await
     .map_err(|err| Error::Io(std::io::Error::other(err.to_string())))??;
+
+    install_guard.mark_succeeded();
     let _ = webview.resources_table().close(package_rid);
     Ok(())
 }
@@ -295,15 +295,18 @@ pub(crate) async fn download_and_install<R: Runtime>(
     on_event: Channel<DownloadEvent>,
     options: Option<DownloadOptions>,
 ) -> CommandResult<DownloadSummary> {
-    let base = webview
-        .resources_table()
-        .get::<UpdateResource>(rid)?
-        .0
-        .clone();
+    let resource = webview.resources_table().get::<UpdateResource>(rid)?;
+    resource.ensure_active()?;
+    let base = resource.update().clone();
     let (update, _) = match options {
         Some(opts) => opts.apply_to(base)?,
         None => (base, None),
     };
-    let listener = ChannelListener { channel: on_event };
-    Ok(update.download_and_install(&listener).await?)
+    let listener = ChannelListener {
+        channel: on_event,
+        resource: Arc::clone(&resource),
+    };
+    Ok(resource
+        .run_cancellable(update.download_and_install(&listener))
+        .await?)
 }

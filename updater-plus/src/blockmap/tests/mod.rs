@@ -7,6 +7,8 @@ use super::{BlockMap, BlockMapFile};
 use crate::Error;
 use crate::chunker::ChunkerConfig;
 
+mod hardening;
+
 // Independent FIPS 180-4 SHA-256 / SHA-512 test vectors (computed outside `crown`).
 const PAYLOAD_SHA512_B64: &str =
     "IfkqAamyK4/Re60IGn0SvbWCnCgO/qVw1+5ZnzVRs13oDcRmuJ0VCrkvxFEG44QhWdBJyMF0I2yXmt2Fo9ssKg==";

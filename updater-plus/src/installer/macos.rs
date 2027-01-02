@@ -6,6 +6,9 @@ use std::process::Command;
 use flate2::read::MultiGzDecoder;
 
 use super::InstallContext;
+use super::archive_guard::{
+    ArchiveLimits, unpack_app_tar_bounded, validate_macos_zip_archive, verify_extracted_bundle_tree,
+};
 use super::codesign::{MacosCodeSignVerifier, MacosSigningRequirement};
 use crate::zstd_stream::{MultiFrameZstdDecoder, is_zstd_magic};
 use crate::{Error, Result};
@@ -21,6 +24,8 @@ pub(crate) struct MacosInstaller;
 
 impl MacosInstaller {
     pub(crate) fn install(package_path: &Path, context: &InstallContext) -> Result<()> {
+        Self::validate_target_app_bundle(&context.extract_path)?;
+
         let mut header = [0u8; 512];
         let len = File::open(package_path)?.read(&mut header)?;
         let header = &header[..len];
@@ -126,6 +131,23 @@ impl MacosInstaller {
         Ok(())
     }
 
+    pub(crate) fn validate_target_app_bundle(target_app: &Path) -> Result<()> {
+        if !target_app
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            return Err(Error::UnsupportedPlatform);
+        }
+        let meta = std::fs::symlink_metadata(target_app)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(Error::Install(format!(
+                "macOS update target '{}' must be an existing .app bundle directory",
+                target_app.display()
+            )));
+        }
+        Ok(())
+    }
+
     fn move_or_ditto(source_app: &Path, target_app: &Path) -> Result<()> {
         match std::fs::rename(source_app, target_app) {
             Ok(()) => Ok(()),
@@ -148,12 +170,14 @@ impl MacosInstaller {
     }
 
     pub(crate) fn extract_app_from_tar<R: Read>(reader: R, dest: &Path) -> Result<PathBuf> {
-        let mut archive = tar::Archive::new(reader);
-        archive.unpack(dest)?;
-        Self::locate_app_bundle(dest)
+        unpack_app_tar_bounded(reader, dest, ArchiveLimits::DEFAULT)?;
+        let app_bundle = Self::locate_app_bundle(dest)?;
+        verify_extracted_bundle_tree(&app_bundle)?;
+        Ok(app_bundle)
     }
 
-    fn extract_app_from_zip(archive_path: &Path, dest: &Path) -> Result<PathBuf> {
+    pub(crate) fn extract_app_from_zip(archive_path: &Path, dest: &Path) -> Result<PathBuf> {
+        validate_macos_zip_archive(archive_path, ArchiveLimits::DEFAULT)?;
         // Use macOS native `ditto` (matching Squirrel.Mac) so framework symlinks, executable bits,
         // and extended attributes required by codesign/Gatekeeper remain intact.
         let output = Command::new("/usr/bin/ditto")
@@ -168,7 +192,9 @@ impl MacosInstaller {
                 stderr.trim()
             )));
         }
-        Self::locate_app_bundle(dest)
+        let app_bundle = Self::locate_app_bundle(dest)?;
+        verify_extracted_bundle_tree(&app_bundle)?;
+        Ok(app_bundle)
     }
 
     fn locate_app_bundle(dir: &Path) -> Result<PathBuf> {

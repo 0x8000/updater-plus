@@ -1,9 +1,9 @@
 use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 
-use super::TEST_PAYLOAD_SHA512;
+use super::{KNOWN_PAYLOAD, KNOWN_SHA512, TEST_PAYLOAD_SHA512};
 use crate::Error;
-use crate::verifier::{ArtifactVerifier, VerifyExpectation};
+use crate::verifier::{ArtifactVerifier, VerifyExpectation, VerifyPolicy};
 
 const BLAKE2B_512_TEST: [u8; 64] = [
     0xa7, 0x10, 0x79, 0xd4, 0x28, 0x53, 0xde, 0xa2, 0x6e, 0x45, 0x30, 0x04, 0x33, 0x86, 0x70, 0xa5,
@@ -90,4 +90,80 @@ fn enforces_signed_version_match_and_rejects_replay_across_prehashed_and_legacy_
                 if signed == "1.2.0" && announced == "1.3.0"
         ));
     }
+}
+
+#[test]
+fn hardens_signed_version_token_edge_cases_and_sha512_encodings() {
+    // CRLF trailing whitespace on version token is trimmed cleanly.
+    ArtifactVerifier::verify_signed_version("timestamp:1\tversion:1.2.3\r", "1.2.3", true)
+        .expect("CRLF version token");
+    // Whitespace-only `version:   ` must be treated as missing rather than matching blank announced.
+    assert!(matches!(
+        ArtifactVerifier::verify_signed_version("timestamp:1\tversion:   ", "   ", true),
+        Err(Error::MissingSignedVersion)
+    ));
+    // Valid signed version against blank announced version must fail closed.
+    assert!(matches!(
+        ArtifactVerifier::verify_signed_version("timestamp:1\tversion:1.2.3", "   ", false),
+        Err(Error::SignedVersionMismatch { .. })
+    ));
+    // Conflicting duplicate `version:` tokens in trusted comment must fail closed with Signature.
+    assert!(matches!(
+        ArtifactVerifier::verify_signed_version(
+            "timestamp:1\tversion:1.0.0\tversion:2.0.0",
+            "1.0.0",
+            true
+        ),
+        Err(Error::Signature(ref msg)) if msg.contains("conflicting version")
+    ));
+    assert!(matches!(
+        ArtifactVerifier::verify_signed_version(
+            "timestamp:1\tversion:1.0.0\tversion:   ",
+            "1.0.0",
+            true
+        ),
+        Err(Error::Signature(ref msg)) if msg.contains("conflicting version")
+    ));
+    // Identical duplicate `version:` tokens are unambiguous and accepted.
+    ArtifactVerifier::verify_signed_version("version:1.0.0\tversion:1.0.0", "1.0.0", true)
+        .expect("identical duplicate version tokens");
+
+    // SHA-512 accepts standard base64, unpadded base64, SRI/colon prefixes, and hex.
+    let raw_digest: [u8; 64] = STANDARD
+        .decode(KNOWN_SHA512)
+        .expect("decode b64")
+        .try_into()
+        .expect("64 bytes");
+    let unpadded = STANDARD_NO_PAD.encode(raw_digest);
+    let hex_lower = crate::blockmap::encode_hex(&raw_digest);
+    let hex_upper = hex_lower.to_ascii_uppercase();
+
+    for accepted in [
+        KNOWN_SHA512.to_string(),
+        unpadded,
+        format!("sha512-{KNOWN_SHA512}"),
+        format!("SHA512:{KNOWN_SHA512}"),
+        hex_lower.clone(),
+        hex_upper,
+        format!("sha512:{hex_lower}"),
+    ] {
+        ArtifactVerifier::verify_reader(
+            std::io::Cursor::new(KNOWN_PAYLOAD),
+            &VerifyPolicy::sha512(&accepted).to_expectation(),
+        )
+        .unwrap_or_else(|e| panic!("expected SHA-512 '{accepted}' to verify: {e}"));
+    }
+
+    // Mismatched 128-char hex SHA-512 formats `actual` as hex in ChecksumMismatch.
+    let wrong_hex = "0".repeat(128);
+    let hex_err = ArtifactVerifier::verify_reader(
+        std::io::Cursor::new(KNOWN_PAYLOAD),
+        &VerifyPolicy::sha512(&wrong_hex).to_expectation(),
+    )
+    .expect_err("wrong hex sha512 must fail");
+    assert!(matches!(
+        hex_err,
+        Error::ChecksumMismatch { ref expected, ref actual }
+            if expected == &wrong_hex && actual == &hex_lower
+    ));
 }

@@ -6,6 +6,9 @@ use std::path::Path;
 use flate2::read::MultiGzDecoder;
 
 use super::InstallContext;
+use super::archive_guard::{
+    ArchiveLimits, copy_bounded, validate_relative_archive_path, validate_relative_archive_str,
+};
 use crate::zstd_stream::{MultiFrameZstdDecoder, is_zstd_magic};
 use crate::{Error, Result};
 
@@ -121,19 +124,27 @@ impl LinuxInstaller {
         format: &str,
     ) -> Result<()> {
         let mut archive = tar::Archive::new(reader);
+        let mut seen = 0usize;
         for entry in archive.entries()? {
             let mut entry = entry?;
+            seen += 1;
+            if seen > ArchiveLimits::DEFAULT.max_entries {
+                return Err(Error::InvalidPackageFormat(format!(
+                    "{format} archive exceeds maximum entry limit"
+                )));
+            }
+            let rel = validate_relative_archive_path(&entry.path()?)?;
             let is_appimage_file = entry.header().entry_type().is_file()
-                && entry
-                    .path()
-                    .ok()
-                    .and_then(|path| {
-                        path.extension()
-                            .map(|ext| ext.eq_ignore_ascii_case("AppImage"))
-                    })
-                    .unwrap_or(false);
+                && rel
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"));
             if is_appimage_file {
-                entry.unpack(target_path)?;
+                let mut out = File::create(target_path)?;
+                copy_bounded(
+                    &mut entry,
+                    &mut out,
+                    ArchiveLimits::DEFAULT.max_single_file_bytes,
+                )?;
                 return Ok(());
             }
         }
@@ -145,15 +156,28 @@ impl LinuxInstaller {
     fn extract_appimage_from_zip(archive_path: &Path, target_path: &Path) -> Result<()> {
         let file = File::open(archive_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
+        if archive.len() > ArchiveLimits::DEFAULT.max_entries {
+            return Err(Error::InvalidPackageFormat(
+                "zip archive exceeds maximum entry limit".into(),
+            ));
+        }
         for index in 0..archive.len() {
             let mut entry = archive.by_index(index)?;
+            if entry.is_symlink() {
+                continue;
+            }
+            let rel = validate_relative_archive_str(entry.name())?;
             let is_appimage_file = entry.is_file()
-                && Path::new(entry.name())
+                && rel
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("AppImage"));
             if is_appimage_file {
                 let mut out = File::create(target_path)?;
-                std::io::copy(&mut entry, &mut out)?;
+                copy_bounded(
+                    &mut entry,
+                    &mut out,
+                    ArchiveLimits::DEFAULT.max_single_file_bytes,
+                )?;
                 return Ok(());
             }
         }

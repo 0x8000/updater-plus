@@ -65,6 +65,7 @@ impl DiffSession {
         max_range_gap: u64,
     ) -> Result<(Self, DiffPlanInfo)> {
         let expectation = policy.validated_expectation()?;
+        remote_blockmap.validate()?;
         let base = cache
             .load_base_with_chunker(remote_blockmap.chunker_config())
             .ok_or_else(|| {
@@ -91,6 +92,7 @@ impl DiffSession {
         base_path: &Path,
         plan: &DownloadPlan,
     ) -> Result<(Self, DiffPlanInfo)> {
+        params.remote_blockmap.validate()?;
         std::fs::create_dir_all(params.cache.directory())?;
         let mut temp_file = tempfile::NamedTempFile::new_in(params.cache.directory())?;
         temp_file.as_file().set_len(plan.total_size)?;
@@ -193,13 +195,14 @@ impl DiffSession {
         // Release the file handle before verifying and persisting (required for atomic rename on Windows).
         let temp_path = self.temp_file.into_temp_path();
 
-        verify_reconstructed_file(&temp_path, &self.blockmap, &self.expectation)?;
+        let chunks_verified =
+            verify_reconstructed_file(&temp_path, &self.blockmap, &self.expectation)?;
         let path = commit_verified_temp_file(
             &self.cache,
             &self.version,
             &self.expectation,
             temp_path,
-            Some(&self.blockmap),
+            Some((&self.blockmap, chunks_verified)),
         )?;
 
         let summary = DownloadSummary::from_counts(

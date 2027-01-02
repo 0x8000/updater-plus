@@ -1,6 +1,7 @@
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use ruzstd::encoding::{CompressionLevel, FrameCompressor, compress};
+use tempfile::SpooledTempFile;
 
 use crate::rsyncable::{GEAR_TABLE, GEAR_WARMUP_BYTES};
 
@@ -10,6 +11,7 @@ pub(crate) const DEFAULT_ZSTD_MAX_FRAME_SIZE: usize = 256 * 1024;
 
 const ZSTD_SEEKABLE_SKIPPABLE_MAGIC: u32 = 0x184D_2A5E;
 const ZSTD_SEEKABLE_FOOTER_MAGIC: u32 = 0x8F92_EAB1;
+const SOLID_OUT_SPOOL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Uncompressed frame-window parameters for [`RsyncableZstdWriter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,8 +246,37 @@ fn write_seek_table<W: Write>(writer: &mut W, entries: &[SeekTableEntry]) -> io:
 }
 
 /// Compresses an entire `source` reader into a single solid Zstandard frame without panicking on
-/// reader or writer I/O failures.
-pub(crate) fn compress_solid_zstd<R: Read, W: Write>(source: R, writer: W) -> io::Result<W> {
+/// reader/writer I/O failures or degenerate `ruzstd` FSE/literal runs.
+pub(crate) fn compress_solid_zstd<R: Read + Seek, W: Write>(
+    mut source: R,
+    mut writer: W,
+) -> io::Result<W> {
+    let start_pos = source.stream_position()?;
+    let fastest_attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let spool = SpooledTempFile::new(SOLID_OUT_SPOOL_BYTES);
+        run_frame_compressor(&mut source, spool, CompressionLevel::Fastest)
+    }));
+
+    let mut completed_spool = match fastest_attempt {
+        Ok(res) => res?,
+        Err(_) => {
+            source.seek(SeekFrom::Start(start_pos))?;
+            let spool = SpooledTempFile::new(SOLID_OUT_SPOOL_BYTES);
+            run_frame_compressor(&mut source, spool, CompressionLevel::Uncompressed)?
+        }
+    };
+
+    completed_spool.seek(SeekFrom::Start(0))?;
+    io::copy(&mut completed_spool, &mut writer)?;
+    writer.flush()?;
+    Ok(writer)
+}
+
+fn run_frame_compressor<R: Read, W: Write>(
+    source: R,
+    writer: W,
+    level: CompressionLevel,
+) -> io::Result<W> {
     struct TrapReader<R> {
         inner: R,
         err: Option<io::Error>,
@@ -296,7 +327,7 @@ pub(crate) fn compress_solid_zstd<R: Read, W: Write>(source: R, writer: W) -> io
         }
     }
 
-    let mut compressor = FrameCompressor::new(CompressionLevel::Fastest);
+    let mut compressor = FrameCompressor::new(level);
     compressor.set_source(TrapReader {
         inner: source,
         err: None,

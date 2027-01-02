@@ -9,11 +9,11 @@ use crown::hash::Hash;
 use crown::hash::sha256::{new256, sum256};
 use crown::hash::sha512::new512;
 use flate2::Compression;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 
-use crate::chunker::{ChunkerConfig, FastCdc};
+use crate::chunker::{ChunkerConfig, FastCdc, MAX_CHUNKER_BLOCK_SIZE};
 use crate::{Error, Result};
 
 #[cfg(test)]
@@ -22,6 +22,10 @@ mod tests;
 const BLOCKMAP_VERSION: &str = "2";
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const MAX_BLOCKMAP_JSON_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_BLOCKMAP_BLOCKS: usize = 2_000_000;
+const MAX_BLOCKMAP_BLOCK_BYTES: u32 = MAX_CHUNKER_BLOCK_SIZE as u32;
+const MAX_BLOCKMAP_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const INITIAL_GZIP_CAPACITY_CAP: usize = 256 * 1024;
 
 struct CappedReader<'a, R> {
     inner: R,
@@ -159,6 +163,7 @@ impl BlockMap {
 
     /// Streams a file from disk to build its blockmap and SHA-512 checksum.
     pub fn generate_from_path(path: &Path, config: ChunkerConfig) -> Result<BlockMapArtifact> {
+        config.validate()?;
         let file = File::open(path)?;
         let reader = BufReader::with_capacity(config.max_size, file);
         Self::generate(reader, "file", config)
@@ -177,20 +182,27 @@ impl BlockMap {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let parsed: Self = if bytes.starts_with(&GZIP_MAGIC) {
             let mut exceeded = false;
-            let reader = CappedReader {
-                inner: GzDecoder::new(bytes),
+            let mut decompressed =
+                Vec::with_capacity(bytes.len().saturating_mul(4).min(INITIAL_GZIP_CAPACITY_CAP));
+            let mut capped = CappedReader {
+                inner: GzDecoder::new(std::io::Cursor::new(bytes)),
                 remaining: MAX_BLOCKMAP_JSON_BYTES,
                 exceeded: &mut exceeded,
             };
-            match serde_json::from_reader(reader) {
-                Ok(map) => map,
-                Err(_) if exceeded => {
+            if let Err(io_err) = capped.read_to_end(&mut decompressed) {
+                if exceeded {
                     return Err(Error::InvalidBlockMap(
                         "decompressed blockmap exceeds 64 MiB limit".into(),
                     ));
                 }
-                Err(error) => return Err(error.into()),
+                return Err(Error::Json(serde_json::Error::io(io_err)));
             }
+            if (capped.inner.into_inner().position() as usize) != bytes.len() {
+                return Err(Error::InvalidBlockMap(
+                    "trailing bytes after gzipped blockmap stream".into(),
+                ));
+            }
+            serde_json::from_slice(&decompressed)?
         } else {
             if bytes.len() as u64 > MAX_BLOCKMAP_JSON_BYTES {
                 return Err(Error::InvalidBlockMap(
@@ -220,6 +232,7 @@ impl BlockMap {
             ));
         }
         let mut min_next_offset = 0u64;
+        let mut total_blocks = 0usize;
         for file in &self.files {
             if file.offset < min_next_offset {
                 return Err(Error::InvalidBlockMap(format!(
@@ -233,17 +246,41 @@ impl BlockMap {
                     file.name
                 )));
             }
+            total_blocks = total_blocks.saturating_add(file.sizes.len());
+            if total_blocks > MAX_BLOCKMAP_BLOCKS {
+                return Err(Error::InvalidBlockMap(format!(
+                    "blockmap block count {total_blocks} exceeds limit {MAX_BLOCKMAP_BLOCKS}"
+                )));
+            }
             let mut cursor = file.offset;
-            for &size in &file.sizes {
+            for (checksum, &size) in file.checksums.iter().zip(&file.sizes) {
                 if size == 0 {
                     return Err(Error::InvalidBlockMap(format!(
                         "blockmap file '{}' contains zero-sized block",
                         file.name
                     )));
                 }
+                if size > MAX_BLOCKMAP_BLOCK_BYTES {
+                    return Err(Error::InvalidBlockMap(format!(
+                        "blockmap file '{}' block size {} exceeds {} byte limit",
+                        file.name, size, MAX_BLOCKMAP_BLOCK_BYTES
+                    )));
+                }
+                if checksum.trim().is_empty() {
+                    return Err(Error::InvalidBlockMap(format!(
+                        "blockmap file '{}' contains empty block checksum",
+                        file.name
+                    )));
+                }
                 cursor = cursor.checked_add(u64::from(size)).ok_or_else(|| {
                     Error::InvalidBlockMap("blockmap block offset overflow".into())
                 })?;
+            }
+            if cursor > MAX_BLOCKMAP_ARTIFACT_BYTES {
+                return Err(Error::InvalidBlockMap(format!(
+                    "blockmap file '{}' end offset {} exceeds maximum artifact size",
+                    file.name, cursor
+                )));
             }
             min_next_offset = cursor;
         }
@@ -260,7 +297,10 @@ impl BlockMap {
         self.files
             .iter()
             .map(|file| {
-                let len: u64 = file.sizes.iter().map(|&s| u64::from(s)).sum();
+                let len = file
+                    .sizes
+                    .iter()
+                    .fold(0u64, |acc, &s| acc.saturating_add(u64::from(s)));
                 file.offset.saturating_add(len)
             })
             .max()
@@ -269,7 +309,9 @@ impl BlockMap {
 
     /// Returns the total number of blocks across all file entries.
     pub fn block_count(&self) -> usize {
-        self.files.iter().map(|file| file.sizes.len()).sum()
+        self.files
+            .iter()
+            .fold(0usize, |acc, file| acc.saturating_add(file.sizes.len()))
     }
 
     /// Verifies a chunk's bytes against an expected base64 SHA-256 checksum (full or 24-byte Electron v2 prefix).
@@ -282,6 +324,33 @@ impl BlockMap {
         }
         let actual = sum256(chunk);
         actual.starts_with(&expected)
+    }
+
+    /// Streams `len` bytes from `reader` in constant memory and verifies its base64 SHA-256 checksum.
+    #[cfg(feature = "engine")]
+    pub(crate) fn verify_chunk_reader<R: Read>(
+        reader: &mut R,
+        len: u64,
+        expected_base64: &str,
+    ) -> Result<bool> {
+        let Ok(expected) = STANDARD.decode(expected_base64) else {
+            return Ok(false);
+        };
+        if expected.len() < 16 || expected.len() > 32 {
+            return Ok(false);
+        }
+        let mut hasher = new256();
+        let mut buf = [0u8; 64 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let step = (remaining.min(buf.len() as u64)) as usize;
+            reader.read_exact(&mut buf[..step])?;
+            hasher
+                .write_all(&buf[..step])
+                .expect("sha256 write is infallible");
+            remaining -= step as u64;
+        }
+        Ok(hasher.sum().starts_with(&expected))
     }
 }
 
