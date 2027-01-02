@@ -13,6 +13,8 @@ const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'>')
     .add(b'?');
 
+const SEGMENT_ENCODE_SET: &AsciiSet = &QUERY_ENCODE_SET.add(b'%').add(b'&').add(b'/').add(b'\\');
+
 /// Resolves updater target strings, endpoint templates, and installation paths.
 pub struct TargetResolver;
 
@@ -74,17 +76,28 @@ impl TargetResolver {
         bundle: &str,
         current_version: &str,
     ) -> Result<Url> {
+        if matches!(target, "." | "..")
+            || matches!(arch, "." | "..")
+            || matches!(bundle, "." | "..")
+        {
+            return Err(Error::InvalidConfig(
+                "endpoint template segment must not be '.' or '..'".into(),
+            ));
+        }
+        let encoded_target = utf8_percent_encode(target, SEGMENT_ENCODE_SET).to_string();
+        let encoded_arch = utf8_percent_encode(arch, SEGMENT_ENCODE_SET).to_string();
+        let encoded_bundle = utf8_percent_encode(bundle, SEGMENT_ENCODE_SET).to_string();
         let encoded_version = utf8_percent_encode(current_version, QUERY_ENCODE_SET).to_string();
         let expanded = endpoint
             .as_str()
-            .replace("{{target}}", target)
-            .replace("%7B%7Btarget%7D%7D", target)
-            .replace("{{arch}}", arch)
-            .replace("%7B%7Barch%7D%7D", arch)
+            .replace("{{target}}", &encoded_target)
+            .replace("%7B%7Btarget%7D%7D", &encoded_target)
+            .replace("{{arch}}", &encoded_arch)
+            .replace("%7B%7Barch%7D%7D", &encoded_arch)
             .replace("{{current_version}}", &encoded_version)
             .replace("%7B%7Bcurrent_version%7D%7D", &encoded_version)
-            .replace("{{bundle_type}}", bundle)
-            .replace("%7B%7Bbundle_type%7D%7D", bundle);
+            .replace("{{bundle_type}}", &encoded_bundle)
+            .replace("%7B%7Bbundle_type%7D%7D", &encoded_bundle);
         Ok(Url::parse(&expanded)?)
     }
 
@@ -112,15 +125,31 @@ impl TargetResolver {
         })?;
 
         #[cfg(target_os = "macos")]
-        if parent.to_string_lossy().contains("Contents/MacOS") {
-            return parent
-                .parent()
-                .and_then(Path::parent)
-                .map(PathBuf::from)
-                .ok_or_else(|| Error::Install("failed to resolve macOS .app bundle path".into()));
+        if let Some(app_bundle) = Self::resolve_macos_app_bundle(executable_path) {
+            return Ok(app_bundle);
         }
 
         Ok(parent)
+    }
+
+    /// Finds the outermost `<App>.app` bundle root when `executable_path` resides inside
+    /// `<App>.app/Contents/...` (including nested helper executables and nested helper `.app`s).
+    pub(crate) fn resolve_macos_app_bundle(executable_path: &Path) -> Option<PathBuf> {
+        let mut outermost_app: Option<PathBuf> = None;
+        let mut prev_ancestor: Option<&Path> = None;
+        for ancestor in executable_path.ancestors() {
+            if ancestor
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                && prev_ancestor
+                    .and_then(Path::file_name)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("Contents"))
+            {
+                outermost_app = Some(ancestor.to_path_buf());
+            }
+            prev_ancestor = Some(ancestor);
+        }
+        outermost_app
     }
 
     /// Returns the compiled host architecture name (e.g. `"x86_64"`, `"aarch64"`).

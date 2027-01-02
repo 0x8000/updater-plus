@@ -201,14 +201,20 @@ impl LinuxInstaller {
         if let Some(password) = Self::prompt_graphical_password() {
             let mut child = Command::new("sudo")
                 .arg("-S")
+                .arg("--")
                 .arg(cmd.program)
                 .args(&cmd.args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                writeln!(stdin, "{password}")?;
+            if let Some(mut stdin) = child.stdin.take()
+                && let Err(err) = writeln!(stdin, "{password}")
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err.into());
             }
             let output = child.wait_with_output()?;
             if output.status.success() {

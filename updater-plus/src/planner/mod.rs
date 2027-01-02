@@ -159,7 +159,7 @@ impl DownloadPlan {
 
     /// Returns true when the delta is too large to justify differential patching.
     pub fn should_fallback_to_full(&self, threshold: f64) -> bool {
-        if self.total_size == 0 || self.reused_bytes == 0 {
+        if self.total_size == 0 || self.reused_bytes == 0 || threshold.is_nan() {
             return true;
         }
         let ratio = self.download_bytes as f64 / self.total_size as f64;

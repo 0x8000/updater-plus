@@ -30,12 +30,9 @@ impl ByteRangeParser {
             r#"(?i)multipart/byteranges\b.*?\bboundary=(?:"([^"]+)"|([^\s;]+))"#,
             content_type
         )
-        .map(|(_, quoted, bare)| {
-            if quoted.is_empty() {
-                bare.to_string()
-            } else {
-                quoted.to_string()
-            }
+        .and_then(|(_, quoted, bare)| {
+            let token = if quoted.is_empty() { bare } else { quoted };
+            (!token.trim().is_empty()).then(|| token.to_string())
         })
     }
 
@@ -44,8 +41,8 @@ impl ByteRangeParser {
         // Matches RFC 9110 byte Content-Range headers:
         // - `bytes 0-1023/4096`
         // - `bytes 100-200/*`
-        let Some((_, start_str, end_str)) =
-            regex_captures!(r"(?i)^\s*bytes\s+(\d+)-(\d+)/(?:\d+|\*)\s*$", header)
+        let Some((_, start_str, end_str, total_str)) =
+            regex_captures!(r"(?i)^\s*bytes\s+(\d+)-(\d+)/(\d+|\*)\s*$", header)
         else {
             return Err(Error::DifferentialTransfer(format!(
                 "invalid Content-Range header '{header}'"
@@ -62,21 +59,48 @@ impl ByteRangeParser {
                 "Content-Range end precedes start".into(),
             ));
         }
+        (end - start).checked_add(1).ok_or_else(|| {
+            Error::DifferentialTransfer("Content-Range length overflows u64".into())
+        })?;
+        if total_str != "*" {
+            let total: u64 = total_str
+                .parse()
+                .map_err(|_| Error::DifferentialTransfer("invalid Content-Range total".into()))?;
+            if end >= total {
+                return Err(Error::DifferentialTransfer(format!(
+                    "Content-Range end {end} exceeds or equals complete length {total}"
+                )));
+            }
+        }
         Ok((start, end))
     }
 
     /// Splits a `multipart/byteranges` body into validated [`ByteRangePart`] entries.
     pub fn parse_multipart(body: &[u8], boundary: &str) -> Result<Vec<ByteRangePart>> {
+        if boundary.trim().is_empty() {
+            return Err(Error::DifferentialTransfer(
+                "multipart/byteranges boundary must not be empty".into(),
+            ));
+        }
         let delimiter = format!("--{boundary}");
         let delimiter_bytes = delimiter.as_bytes();
         let mut parts = Vec::new();
-        let mut cursor = Self::find_subslice(body, delimiter_bytes, 0).ok_or_else(|| {
+        let mut cursor = Self::find_opening_boundary(body, delimiter_bytes).ok_or_else(|| {
             Error::DifferentialTransfer("multipart/byteranges missing opening boundary".into())
         })?;
 
         loop {
             cursor += delimiter_bytes.len();
             if body[cursor..].starts_with(b"--") {
+                let after_close = &body[cursor + 2..];
+                if !after_close.is_empty()
+                    && !after_close.starts_with(b"\r\n")
+                    && !after_close.starts_with(b"\n")
+                {
+                    return Err(Error::DifferentialTransfer(
+                        "malformed closing multipart boundary".into(),
+                    ));
+                }
                 break;
             }
             if body[cursor..].starts_with(b"\r\n") {
@@ -120,9 +144,7 @@ impl ByteRangeParser {
                 data: body[data_start..data_end].to_vec(),
             });
 
-            cursor = Self::find_subslice(body, delimiter_bytes, data_end).ok_or_else(|| {
-                Error::DifferentialTransfer("multipart/byteranges missing closing boundary".into())
-            })?;
+            cursor = Self::expect_next_boundary(body, delimiter_bytes, data_end)?;
         }
 
         if parts.is_empty() {
@@ -131,6 +153,44 @@ impl ByteRangeParser {
             ));
         }
         Ok(parts)
+    }
+
+    fn find_opening_boundary(body: &[u8], delimiter: &[u8]) -> Option<usize> {
+        let mut search_from = 0usize;
+        while let Some(pos) = Self::find_subslice(body, delimiter, search_from) {
+            let at_line_start = pos == 0 || body[pos - 1] == b'\n';
+            let after = &body[pos + delimiter.len()..];
+            let valid_suffix = after.starts_with(b"\r\n")
+                || after.starts_with(b"\n")
+                || after.starts_with(b"--\r\n")
+                || after.starts_with(b"--\n")
+                || after == b"--";
+            if at_line_start && valid_suffix {
+                return Some(pos);
+            }
+            search_from = pos + 1;
+        }
+        None
+    }
+
+    fn expect_next_boundary(body: &[u8], delimiter: &[u8], data_end: usize) -> Result<usize> {
+        let tail = &body[data_end..];
+        let nl_len = if tail.starts_with(b"\r\n") {
+            2
+        } else if tail.starts_with(b"\n") {
+            1
+        } else {
+            return Err(Error::DifferentialTransfer(
+                "multipart/byteranges missing closing boundary".into(),
+            ));
+        };
+        if tail[nl_len..].starts_with(delimiter) {
+            Ok(data_end + nl_len)
+        } else {
+            Err(Error::DifferentialTransfer(
+                "multipart/byteranges missing closing boundary".into(),
+            ))
+        }
     }
 
     fn extract_part_content_range(headers: &str) -> Result<(u64, u64)> {

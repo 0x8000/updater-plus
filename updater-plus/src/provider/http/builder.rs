@@ -14,6 +14,9 @@ use super::middleware::{
 use crate::downloader::TransferOptions;
 use crate::{Error, Result};
 
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Builder for configuring a reusable [`HttpDownloader`].
 #[derive(Default)]
 pub struct HttpDownloaderBuilder {
@@ -150,11 +153,14 @@ pub(crate) fn build_reqwest_client(
     proxy: Option<&Url>,
     configurator: Option<&ClientConfigurator>,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().user_agent(concat!(
-        env!("CARGO_PKG_NAME"),
-        "/",
-        env!("CARGO_PKG_VERSION")
-    ));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .read_timeout(DEFAULT_READ_TIMEOUT)
+        .user_agent(concat!(
+            env!("CARGO_PKG_NAME"),
+            "/",
+            env!("CARGO_PKG_VERSION")
+        ));
     if let Some(timeout) = timeout {
         builder = builder.timeout(timeout);
     }

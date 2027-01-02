@@ -20,18 +20,18 @@ const RSYNCABLE_ZIP_SPOOL_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const STREAM_COPY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EntryKind {
+pub(super) enum EntryKind {
     File,
     Symlink,
     EmptyDir,
 }
 
 #[derive(Debug, Clone)]
-struct CollectedEntry {
-    rel: PathBuf,
-    full: PathBuf,
-    kind: EntryKind,
-    unix_mode: Option<u32>,
+pub(super) struct CollectedEntry {
+    pub(super) rel: PathBuf,
+    pub(super) full: PathBuf,
+    pub(super) kind: EntryKind,
+    pub(super) unix_mode: Option<u32>,
 }
 
 #[cfg(test)]
@@ -75,7 +75,7 @@ pub(crate) fn pack_directory_zip_with_options(
     order: EntryOrder,
     spool_bytes: usize,
 ) -> updater_plus::Result<()> {
-    let entries = collect_directory_entries(root, order)?;
+    let entries = collect_directory_entries(root, order, Some(output))?;
     let out_dir = output_parent(output);
     let staging = tempfile::Builder::new()
         .prefix(".pack-zip-stage-")
@@ -87,7 +87,7 @@ pub(crate) fn pack_directory_zip_with_options(
     let mut scratch = vec![0u8; 256 * 1024];
 
     for entry in entries {
-        let name = entry.rel.to_string_lossy().replace('\\', "/");
+        let name = rel_path_utf8(&entry.rel)?.replace('\\', "/");
         let unix_mode = entry.unix_mode;
         let options = apply_unix_mode(base_options, unix_mode);
 
@@ -102,7 +102,7 @@ pub(crate) fn pack_directory_zip_with_options(
             }
             EntryKind::Symlink => {
                 let link_target = std::fs::read_link(&entry.full)?;
-                let target_str = link_target.to_string_lossy().replace('\\', "/");
+                let target_str = rel_path_utf8(&link_target)?.replace('\\', "/");
                 writer.add_symlink(name, target_str, options)?;
             }
             EntryKind::File if rsyncable => {
@@ -143,10 +143,20 @@ pub(crate) fn output_parent(output: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-fn collect_directory_entries(
+pub(super) fn rel_path_utf8(path: &Path) -> updater_plus::Result<&str> {
+    path.to_str().ok_or_else(|| {
+        updater_plus::Error::InvalidPackageFormat(format!(
+            "archive member path is not valid UTF-8: '{}'",
+            path.display()
+        ))
+    })
+}
+
+pub(super) fn collect_directory_entries(
     root: &Path,
     order: EntryOrder,
-) -> std::io::Result<Vec<CollectedEntry>> {
+    exclude_output: Option<&Path>,
+) -> updater_plus::Result<Vec<CollectedEntry>> {
     let prefix_base = if root
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
@@ -157,8 +167,17 @@ fn collect_directory_entries(
     } else {
         root
     };
+    let excluded_canonical = exclude_output.and_then(|out| std::fs::canonicalize(out).ok());
     let mut entries = Vec::new();
-    collect_sorted_entries(prefix_base, root, &mut entries)?;
+    collect_sorted_entries(
+        prefix_base,
+        root,
+        excluded_canonical.as_deref(),
+        &mut entries,
+    )?;
+    for entry in &entries {
+        rel_path_utf8(&entry.rel)?;
+    }
     entries.sort_by(|a, b| match order {
         EntryOrder::Lexicographic => a.rel.cmp(&b.rel),
         EntryOrder::ChangingLast => compare_changing_last(
@@ -169,15 +188,22 @@ fn collect_directory_entries(
     Ok(entries)
 }
 
-/// Returns true for macOS Finder / AppleDouble metadata files that break `.app` code signatures.
-fn is_macos_metadata_junk(file_name: &std::ffi::OsStr) -> bool {
+/// Returns true for macOS Finder / AppleDouble metadata files or transient staging files.
+pub(crate) fn is_macos_metadata_junk(file_name: &std::ffi::OsStr) -> bool {
     let bytes = file_name.as_encoded_bytes();
-    bytes == b".DS_Store" || bytes.starts_with(b"._")
+    bytes == b".DS_Store"
+        || bytes.starts_with(b"._")
+        || bytes.starts_with(b".pack-zip-stage-")
+        || bytes.starts_with(b".pack-targz-stage-")
+        || bytes.starts_with(b".pack-tarzst-stage-")
+        || bytes.starts_with(b".repack-deb-stage-")
+        || bytes.starts_with(b".blockmap-stage-")
 }
 
 fn collect_sorted_entries(
     prefix_base: &Path,
     current: &Path,
+    excluded_canonical: Option<&Path>,
     out: &mut Vec<CollectedEntry>,
 ) -> std::io::Result<()> {
     let mut children: Vec<PathBuf> = std::fs::read_dir(current)?
@@ -192,6 +218,14 @@ fn collect_sorted_entries(
         }
         let meta = std::fs::symlink_metadata(&path)?;
         let file_type = meta.file_type();
+        if !file_type.is_symlink()
+            && let Some(excluded) = excluded_canonical
+            && std::fs::canonicalize(&path)
+                .ok()
+                .is_some_and(|cand| cand == excluded)
+        {
+            continue;
+        }
         let unix_mode = entry_unix_mode(&meta);
         let rel = path
             .strip_prefix(prefix_base)
@@ -199,7 +233,7 @@ fn collect_sorted_entries(
             .to_path_buf();
         if file_type.is_dir() {
             let before = out.len();
-            collect_sorted_entries(prefix_base, &path, out)?;
+            collect_sorted_entries(prefix_base, &path, excluded_canonical, out)?;
             if out.len() == before {
                 out.push(CollectedEntry {
                     rel,

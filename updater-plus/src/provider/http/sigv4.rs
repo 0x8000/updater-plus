@@ -180,7 +180,7 @@ impl SigV4Authorizer {
                 signed_map
                     .entry(lower)
                     .or_default()
-                    .push(raw.trim().to_string());
+                    .push(raw.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }
 

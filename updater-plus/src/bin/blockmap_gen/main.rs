@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
@@ -19,7 +20,7 @@ mod tests;
 
 pub(crate) use cli::Cli;
 use cli::{Commands, ManifestArgs, ManifestFormat, PackTarzstArgs};
-use pack::{EntryOrder, PackTarzstOptions};
+use pack::{EntryOrder, PackTarzstOptions, output_parent};
 use zstd_rsyncable::ZstdFrameConfig;
 
 fn main() {
@@ -170,7 +171,7 @@ impl Cli {
         let artifact = BlockMap::generate_from_path(input, config)?;
         let encoded = artifact.blockmap.to_gzip_bytes()?;
         let out_path = output.unwrap_or_else(|| Self::default_blockmap_path(input));
-        std::fs::write(&out_path, &encoded)?;
+        atomic_write_file(&out_path, &encoded)?;
         let encoded_len = encoded.len();
         Ok((out_path, artifact, encoded_len))
     }
@@ -198,9 +199,12 @@ impl Cli {
         let (map_path, artifact, blockmap_len) =
             Self::write_blockmap_file(&input, blockmap_output, config)?;
 
+        let clean_signature = signature
+            .map(|sig| sig.trim().to_string())
+            .filter(|sig| !sig.is_empty());
         let platform = ReleasePlatform {
             url,
-            signature,
+            signature: clean_signature,
             sha512: Some(artifact.sha512),
             sha256: Some(artifact.sha256),
             size: Some(artifact.size),
@@ -220,7 +224,7 @@ impl Cli {
             ManifestFormat::Tauri => manifest.to_tauri_json()?,
             ManifestFormat::Electron => manifest.to_electron_yaml(&[target])?,
         };
-        std::fs::write(&output, content)?;
+        atomic_write_file(&output, content.as_bytes())?;
         println!("wrote {} and {}", output.display(), map_path.display());
         Ok(())
     }
@@ -270,4 +274,16 @@ impl Cli {
         name.push(".blockmap");
         PathBuf::from(name)
     }
+}
+
+fn atomic_write_file(target: &Path, bytes: &[u8]) -> updater_plus::Result<()> {
+    let parent = output_parent(target);
+    std::fs::create_dir_all(parent)?;
+    let mut staging = tempfile::Builder::new()
+        .prefix(".blockmap-stage-")
+        .tempfile_in(parent)?;
+    staging.write_all(bytes)?;
+    staging.as_file().sync_all()?;
+    staging.persist(target).map_err(|err| err.error)?;
+    Ok(())
 }

@@ -9,6 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOW;
 use windows_sys::w;
 
 use super::InstallContext;
+use super::archive_guard::{ArchiveLimits, copy_bounded, extract_zip_no_symlinks_bounded};
 use super::authenticode::{AuthenticodePolicy, WindowsAuthenticodeVerifier};
 use crate::config::WindowsInstallMode;
 use crate::zstd_stream::{MultiFrameZstdDecoder, is_zstd_magic};
@@ -83,30 +84,10 @@ impl WindowsInstaller {
             .tempdir_in(temp_root)?;
 
         if infer::archive::is_zip(header) {
-            let mut archive = zip::ZipArchive::new(File::open(package_path)?)?;
-            archive.extract(temp_dir.path())?;
-            let mut entries: Vec<PathBuf> = std::fs::read_dir(temp_dir.path())?
-                .collect::<std::io::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|entry| entry.path())
-                .collect();
-            entries.sort();
-            for path in entries {
-                if !path.is_file() {
-                    continue;
-                }
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                {
-                    return Ok((temp_dir, path, false));
-                }
-                if path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
-                {
-                    return Ok((temp_dir, path, true));
-                }
+            extract_zip_no_symlinks_bounded(package_path, temp_dir.path(), ArchiveLimits::DEFAULT)?;
+            if let Some((installer_path, is_msi)) = Self::find_extracted_installer(temp_dir.path())?
+            {
+                return Ok((temp_dir, installer_path, is_msi));
             }
             return Err(Error::InvalidPackageFormat(
                 "Windows installer (.exe or .msi) not found inside zip archive".into(),
@@ -135,6 +116,49 @@ impl WindowsInstaller {
         ))
     }
 
+    fn find_extracted_installer(dir: &Path) -> Result<Option<(PathBuf, bool)>> {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+
+        let mut subdirs = Vec::new();
+        for path in entries {
+            let meta = std::fs::symlink_metadata(&path)?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            {
+                return Ok(Some((path, false)));
+            }
+            if path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
+            {
+                return Ok(Some((path, true)));
+            }
+        }
+        for sub in subdirs {
+            if let Some(found) = Self::find_extracted_installer(&sub)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     fn stage_zstd_installer(
         package_path: &Path,
         temp_dir: tempfile::TempDir,
@@ -144,7 +168,11 @@ impl WindowsInstaller {
         let raw_path = temp_dir.path().join("payload.bin");
         let mut decoder = MultiFrameZstdDecoder::new(File::open(package_path)?);
         let mut out = File::create(&raw_path)?;
-        std::io::copy(&mut decoder, &mut out)?;
+        copy_bounded(
+            &mut decoder,
+            &mut out,
+            ArchiveLimits::DEFAULT.max_single_file_bytes,
+        )?;
         drop(out);
 
         let mut inner_header = [0u8; 512];
@@ -259,7 +287,7 @@ impl WindowsInstaller {
         looks_like_version && !suffix.is_empty()
     }
 
-    fn sanitize_stem(raw: &str) -> String {
+    pub(crate) fn sanitize_stem(raw: &str) -> String {
         let cleaned: String = raw
             .chars()
             .map(|ch| {
@@ -272,10 +300,11 @@ impl WindowsInstaller {
                 }
             })
             .collect();
-        if cleaned.is_empty() {
+        let trimmed = cleaned.trim_matches([' ', '.']);
+        if trimmed.is_empty() {
             "app".into()
         } else {
-            cleaned
+            trimmed.to_string()
         }
     }
 

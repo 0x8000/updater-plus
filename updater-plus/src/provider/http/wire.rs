@@ -108,7 +108,9 @@ pub(super) async fn read_multipart_partial(
     boundary: &str,
     ranges: &[ByteRange],
 ) -> Result<RangeFetchResult> {
-    let payload_sum: u64 = ranges.iter().map(|r| r.len()).sum();
+    let payload_sum = ranges
+        .iter()
+        .fold(0u64, |acc, r| acc.saturating_add(r.len()));
     let max_wire = payload_sum
         .saturating_add(MULTIPART_FRAMING_BASE_SLACK)
         .saturating_add((ranges.len() as u64) * MULTIPART_FRAMING_SLACK_PER_PART);

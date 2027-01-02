@@ -77,7 +77,9 @@ impl RangeCoverage {
     }
 
     pub(crate) fn remaining_bytes(&self) -> u64 {
-        self.missing.iter().map(|range| range.len()).sum()
+        self.missing
+            .iter()
+            .fold(0u64, |acc, range| acc.saturating_add(range.len()))
     }
 
     pub(crate) fn is_complete(&self) -> bool {

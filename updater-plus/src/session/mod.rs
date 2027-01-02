@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::blockmap::BlockMap;
@@ -14,6 +14,7 @@ mod full;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use coverage::RangeCoverage;
 pub(crate) use diff::DiffSessionOpenParams;
 pub use diff::{DiffPlanInfo, DiffSession};
 pub use full::FullSession;
@@ -29,13 +30,10 @@ pub struct DownloadedPackage {
 
 pub(crate) fn verify_blockmap_chunks(path: &Path, blockmap: &BlockMap) -> Result<()> {
     let mut file = File::open(path)?;
-    let mut scratch = Vec::new();
     for entry in &blockmap.files {
         file.seek(SeekFrom::Start(entry.offset))?;
         for (checksum, &size) in entry.checksums.iter().zip(&entry.sizes) {
-            scratch.resize(size as usize, 0);
-            file.read_exact(&mut scratch)?;
-            if !BlockMap::verify_chunk(&scratch, checksum) {
+            if !BlockMap::verify_chunk_reader(&mut file, u64::from(size), checksum)? {
                 return Err(Error::DifferentialTransfer(
                     "reconstructed chunk failed blockmap SHA-256 verification".into(),
                 ));
@@ -49,7 +47,7 @@ pub(crate) fn verify_reconstructed_file(
     path: &Path,
     blockmap: &BlockMap,
     expectation: &VerifyExpectation,
-) -> Result<()> {
+) -> Result<bool> {
     ArtifactVerifier::verify_file(path, expectation)?;
     let has_full_hash = expectation
         .sha512
@@ -61,8 +59,9 @@ pub(crate) fn verify_reconstructed_file(
             .is_some_and(|digest| !digest.trim().is_empty());
     if !has_full_hash {
         verify_blockmap_chunks(path, blockmap)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn commit_verified_temp_file(
@@ -70,13 +69,14 @@ pub(crate) fn commit_verified_temp_file(
     version: &str,
     verification: &VerifyExpectation,
     verified_file: tempfile::TempPath,
-    known_blockmap: Option<&BlockMap>,
+    known_blockmap: Option<(&BlockMap, bool)>,
 ) -> Result<PathBuf> {
     let actual_size = std::fs::metadata(&verified_file)?.len();
     let (blockmap, sha512, sha256) = match known_blockmap {
-        Some(map)
+        Some((map, chunks_already_verified))
             if map.total_size() == actual_size
-                && verify_blockmap_chunks(&verified_file, map).is_ok() =>
+                && (chunks_already_verified
+                    || verify_blockmap_chunks(&verified_file, map).is_ok()) =>
         {
             (
                 map.clone(),
@@ -91,7 +91,9 @@ pub(crate) fn commit_verified_temp_file(
                     "known blockmap disagreed with verified artifact; regenerating local blockmap"
                 );
             }
-            let chunker = other.map(BlockMap::chunker_config).unwrap_or_default();
+            let chunker = other
+                .map(|(map, _)| map.chunker_config())
+                .unwrap_or_default();
             let artifact = BlockMap::generate_from_path(&verified_file, chunker)?;
             (
                 artifact.blockmap,

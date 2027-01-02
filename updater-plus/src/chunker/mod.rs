@@ -5,6 +5,9 @@ use crate::{Error, Result};
 #[cfg(test)]
 mod tests;
 
+/// Maximum permitted FastCDC chunk size (`16 MiB`) to guarantee bounded streaming memory.
+pub const MAX_CHUNKER_BLOCK_SIZE: usize = 16 * 1024 * 1024;
+
 const GEAR_TABLE: [u64; 256] = build_gear_table();
 const WINDOW_BYTES: usize = 64;
 
@@ -62,6 +65,12 @@ impl ChunkerConfig {
             return Err(Error::InvalidBlockMap(
                 "chunker max_size exceeds u32 range".into(),
             ));
+        }
+        if self.max_size > MAX_CHUNKER_BLOCK_SIZE {
+            return Err(Error::InvalidBlockMap(format!(
+                "chunker max_size {} exceeds maximum allowed {} bytes",
+                self.max_size, MAX_CHUNKER_BLOCK_SIZE
+            )));
         }
         Ok(())
     }

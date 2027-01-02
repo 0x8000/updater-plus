@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::str::FromStr;
 
@@ -9,7 +9,6 @@ use crown::core::CoreWrite;
 use crown::hash::Hash;
 use crown::hash::sha256::{Sha256, new256, sum256};
 use crown::hash::sha512::{Sha512, new512, sum512};
-use lazy_regex::regex_captures;
 use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use semver::Version;
 
@@ -23,6 +22,7 @@ mod tests;
 pub use policy::{Checksum, VerifyExpectation, VerifyPolicy};
 
 const STREAM_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_LEGACY_MINISIGN_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Default)]
 struct StreamSinks<'a> {
@@ -114,12 +114,21 @@ impl ArtifactVerifier {
         ) -> Result<()> {
             let (public_key, signature) = minisign;
             tracing::warn!(
-                "minisign signature uses legacy non-prehashed mode; falling back to buffered verification"
+                "minisign signature uses legacy non-prehashed mode; falling back to bounded buffered verification"
             );
             let mut data = Vec::new();
-            reader.read_to_end(&mut data)?;
+            reader
+                .by_ref()
+                .take(MAX_LEGACY_MINISIGN_BYTES + 1)
+                .read_to_end(&mut data)?;
+            if data.len() as u64 > MAX_LEGACY_MINISIGN_BYTES {
+                return Err(Error::Signature(format!(
+                    "legacy non-prehashed minisign verification exceeds {} MiB limit; sign with prehashed minisign (-H)",
+                    MAX_LEGACY_MINISIGN_BYTES / (1024 * 1024)
+                )));
+            }
             if let Some(expected) = expectation.sha512.as_deref() {
-                digest::check_sha512(expected, ArtifactVerifier::sha512_bytes(&data))?;
+                digest::check_sha512(expected, sum512(&data))?;
             }
             if let Some(expected) = expectation.sha256.as_deref() {
                 digest::check_sha256(expected, sum256(&data))?;
@@ -158,7 +167,7 @@ impl ArtifactVerifier {
         Self::stream_reader(reader, &mut sinks)?;
 
         if let (Some(expected), Some(mut hasher)) = (expectation.sha512.as_deref(), sinks.sha512) {
-            digest::check_sha512(expected, STANDARD.encode(hasher.sum()))?;
+            digest::check_sha512(expected, hasher.sum())?;
         }
 
         if let (Some(expected), Some(mut hasher)) = (expectation.sha256.as_deref(), sinks.sha256) {
@@ -229,12 +238,38 @@ impl ArtifactVerifier {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn extract_signed_version(trusted_comment: &str) -> Option<&str> {
-        // Matches Tauri minisign trusted-comment version tokens:
-        // - `version:1.2.3` at start of comment
-        // - `timestamp:1700000000\tfile:app.tar.gz\tversion:1.2.3`
-        // - `timestamp:1700000000\tversion:v1.2.3-beta.1\tfile:app.tar.gz`
-        regex_captures!(r"(?:^|\t)version:([^\t]+)", trusted_comment).map(|(_, version)| version)
+        Self::extract_checked_signed_version(trusted_comment)
+            .ok()
+            .flatten()
+    }
+
+    fn extract_checked_signed_version(trusted_comment: &str) -> Result<Option<&str>> {
+        let mut found: Option<&str> = None;
+        for token in trusted_comment.split('\t') {
+            let Some(raw_ver) = token.strip_prefix("version:") else {
+                continue;
+            };
+            let trimmed = raw_ver.trim();
+            if trimmed.is_empty() {
+                if found.is_some() {
+                    return Err(Error::Signature(
+                        "minisign trusted comment contains conflicting version tokens".into(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(prev) = found
+                && prev != trimmed
+            {
+                return Err(Error::Signature(
+                    "minisign trusted comment contains conflicting version tokens".into(),
+                ));
+            }
+            found = Some(trimmed);
+        }
+        Ok(found)
     }
 
     pub(crate) fn verify_signed_version(
@@ -242,7 +277,7 @@ impl ArtifactVerifier {
         announced_version: &str,
         require_signed_version: bool,
     ) -> Result<()> {
-        let Some(signed) = Self::extract_signed_version(trusted_comment) else {
+        let Some(signed) = Self::extract_checked_signed_version(trusted_comment)? else {
             return if require_signed_version {
                 Err(Error::MissingSignedVersion)
             } else {
@@ -250,12 +285,20 @@ impl ArtifactVerifier {
             };
         };
 
+        let announced = announced_version.trim();
+        if announced.is_empty() {
+            return Err(Error::SignedVersionMismatch {
+                signed: signed.to_string(),
+                announced: announced_version.to_string(),
+            });
+        }
+
         let matches = match (
             Version::from_str(signed.trim_start_matches('v')),
-            Version::from_str(announced_version.trim_start_matches('v')),
+            Version::from_str(announced.trim_start_matches('v')),
         ) {
             (Ok(signed_ver), Ok(announced_ver)) => signed_ver == announced_ver,
-            _ => signed == announced_version,
+            _ => signed == announced,
         };
 
         if matches {
@@ -263,7 +306,7 @@ impl ArtifactVerifier {
         } else {
             Err(Error::SignedVersionMismatch {
                 signed: signed.to_string(),
-                announced: announced_version.to_string(),
+                announced: announced.to_string(),
             })
         }
     }

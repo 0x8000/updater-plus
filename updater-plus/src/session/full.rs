@@ -78,7 +78,7 @@ impl FullSession {
             &self.version,
             &self.expectation,
             temp_path,
-            known_blockmap,
+            known_blockmap.map(|map| (map, false)),
         )?;
 
         let summary = DownloadSummary::from_counts(

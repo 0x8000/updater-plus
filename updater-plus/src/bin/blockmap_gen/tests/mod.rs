@@ -7,6 +7,7 @@ mod archive;
 mod cli;
 mod deb;
 mod deb_zstd;
+mod hardening;
 mod ordering_delta;
 mod ordering_tiers;
 mod tarzst_frames;

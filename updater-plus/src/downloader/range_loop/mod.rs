@@ -8,6 +8,15 @@ use crate::provider::{ByteStream, DownloadSession, RangeCapability, RangeFetchRe
 use crate::session::DiffSession;
 use crate::{Error, Result, TransportErrorKind};
 
+mod batch;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use batch::{
+    MAX_MULTIPART_BATCH_BYTES, MAX_SINGLE_RANGE_BYTES, split_multipart_batches,
+    split_oversized_ranges, verify_parts_cover_requested,
+};
+
 #[derive(Clone, Copy)]
 struct RangeRetryPolicy {
     max_retries: usize,
@@ -50,6 +59,10 @@ async fn fetch_ranges_with_retry(
     let mut attempt = 0usize;
     loop {
         match session.fetch_ranges(ranges.clone()).await {
+            Ok(RangeFetchResult::Parts(parts)) => {
+                verify_parts_cover_requested(&ranges, &parts)?;
+                return Ok(RangeFetchResult::Parts(parts));
+            }
             Ok(outcome) => return Ok(outcome),
             Err(error) if is_retryable_range_error(&error) && attempt < policy.max_retries => {
                 let delay = policy.backoff_for(attempt);
@@ -100,13 +113,15 @@ pub(crate) enum RangeLoopOutcome {
 
 pub(crate) async fn fetch_ranges_into_session<L: DownloadListener>(
     session: &dyn DownloadSession,
-    ranges: &[ByteRange],
+    raw_ranges: &[ByteRange],
     mut diff_session: DiffSession,
     listener: &L,
 ) -> Result<RangeLoopOutcome> {
-    if ranges.is_empty() {
+    if raw_ranges.is_empty() {
         return Ok(RangeLoopOutcome::Completed(Box::new(diff_session)));
     }
+    let bounded_ranges = split_oversized_ranges(raw_ranges, MAX_SINGLE_RANGE_BYTES);
+    let ranges = bounded_ranges.as_slice();
 
     match session.capabilities().range {
         RangeCapability::FullOnly => Ok(RangeLoopOutcome::Fallback(FallbackDetail::reason(
@@ -136,20 +151,16 @@ pub(crate) async fn fetch_ranges_into_session<L: DownloadListener>(
                 )
                 .await;
             }
-            let batch_size = max_ranges_per_call.max(1);
-            let chunks: Vec<&[ByteRange]> = ranges.chunks(batch_size).collect();
+            let chunks =
+                split_multipart_batches(ranges, max_ranges_per_call, MAX_MULTIPART_BATCH_BYTES);
             for (batch_idx, batch) in chunks.iter().enumerate() {
                 let degraded = matches!(
                     session.capabilities().range,
                     RangeCapability::SingleRange { .. }
                 );
                 if batch.len() == 1 || degraded {
-                    let remaining: Vec<ByteRange> = chunks[batch_idx..]
-                        .iter()
-                        .copied()
-                        .flatten()
-                        .copied()
-                        .collect();
+                    let remaining: Vec<ByteRange> =
+                        chunks[batch_idx..].iter().flatten().copied().collect();
                     return fetch_single_ranges(
                         session,
                         &remaining,
@@ -159,7 +170,7 @@ pub(crate) async fn fetch_ranges_into_session<L: DownloadListener>(
                     )
                     .await;
                 }
-                match fetch_ranges_with_retry(session, batch.to_vec(), RangeRetryPolicy::DEFAULT)
+                match fetch_ranges_with_retry(session, batch.clone(), RangeRetryPolicy::DEFAULT)
                     .await
                 {
                     Ok(RangeFetchResult::Parts(parts)) => {
@@ -173,12 +184,8 @@ pub(crate) async fn fetch_ranges_into_session<L: DownloadListener>(
                         }
                     }
                     Ok(RangeFetchResult::DegradeToSingle) => {
-                        let remaining: Vec<ByteRange> = chunks[batch_idx..]
-                            .iter()
-                            .copied()
-                            .flatten()
-                            .copied()
-                            .collect();
+                        let remaining: Vec<ByteRange> =
+                            chunks[batch_idx..].iter().flatten().copied().collect();
                         return fetch_single_ranges(
                             session,
                             &remaining,
