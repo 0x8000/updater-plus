@@ -238,3 +238,107 @@ fn trims_only_trailing_newlines_from_password_output() {
     assert_eq!(LinuxInstaller::trim_password_output(b"pw\n\n"), "pw");
     assert_eq!(LinuxInstaller::trim_password_output(b"a\nb\n"), "a\nb");
 }
+
+#[cfg(all(feature = "native-installer", target_os = "linux"))]
+#[test]
+fn extract_appimage_from_tar_enforces_cumulative_max_total_bytes_across_preceding_entries() {
+    use std::io::Cursor;
+
+    use crate::installer::archive_guard::ArchiveLimits;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let out_path = dir.path().join("out.AppImage");
+
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in ["pad_a.bin", "pad_b.bin"] {
+        let payload = [0x55u8; 1024];
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Regular);
+        hdr.set_mode(0o644);
+        hdr.set_size(payload.len() as u64);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, name, Cursor::new(payload))
+            .expect("append padding");
+    }
+    let app_payload = [0x7Fu8; 1024];
+    let mut app_hdr = tar::Header::new_gnu();
+    app_hdr.set_entry_type(tar::EntryType::Regular);
+    app_hdr.set_mode(0o755);
+    app_hdr.set_size(app_payload.len() as u64);
+    app_hdr.set_cksum();
+    builder
+        .append_data(&mut app_hdr, "MyApp.AppImage", Cursor::new(app_payload))
+        .expect("append appimage");
+    let tar_bytes = builder.into_inner().expect("tar");
+
+    // 1. Overflow while draining preceding non-AppImage entries (2048 > 1500) aborts before creating out_path.
+    let skip_err = LinuxInstaller::extract_appimage_from_tar_bounded(
+        Cursor::new(&tar_bytes),
+        &out_path,
+        "tar.gz",
+        ArchiveLimits {
+            max_entries: 16,
+            max_total_bytes: 1500,
+            max_single_file_bytes: 2048,
+        },
+    )
+    .expect_err("preceding entries exceeding max_total_bytes must fail");
+    assert!(
+        matches!(skip_err, Error::InvalidPackageFormat(ref msg) if msg.contains("exceeds maximum allowed 476 bytes")),
+        "got {skip_err:?}"
+    );
+    assert!(
+        !out_path.exists(),
+        "must not create target before reaching AppImage entry"
+    );
+
+    // 2. Entry-count cap (3 entries > max_entries = 2) is enforced before extracting entry 3.
+    let entry_err = LinuxInstaller::extract_appimage_from_tar_bounded(
+        Cursor::new(&tar_bytes),
+        &out_path,
+        "tar.gz",
+        ArchiveLimits {
+            max_entries: 2,
+            max_total_bytes: 3072,
+            max_single_file_bytes: 1024,
+        },
+    )
+    .expect_err("exceeding max_entries must fail");
+    assert!(
+        matches!(entry_err, Error::InvalidPackageFormat(ref msg) if msg.contains("tar.gz archive exceeds maximum entry limit")),
+        "got {entry_err:?}"
+    );
+    assert!(!out_path.exists());
+
+    // 3. Off-by-one cumulative limit (3071 < 3072) fails on the AppImage entry with remaining cap = 1023.
+    let err = LinuxInstaller::extract_appimage_from_tar_bounded(
+        Cursor::new(&tar_bytes),
+        &out_path,
+        "tar.gz",
+        ArchiveLimits {
+            max_entries: 16,
+            max_total_bytes: 3071,
+            max_single_file_bytes: 2048,
+        },
+    )
+    .expect_err("cumulative decompressed bytes exceeding max_total_bytes by 1 byte must fail");
+    assert!(
+        matches!(err, Error::InvalidPackageFormat(ref msg) if msg.contains("exceeds maximum allowed 1023 bytes")),
+        "got {err:?}"
+    );
+
+    // 4. Exact inclusive boundaries (3 entries, 1024 single-file, 3072 cumulative) succeed.
+    LinuxInstaller::extract_appimage_from_tar_bounded(
+        Cursor::new(&tar_bytes),
+        &out_path,
+        "tar.gz",
+        ArchiveLimits {
+            max_entries: 3,
+            max_total_bytes: 3072,
+            max_single_file_bytes: 1024,
+        },
+    )
+    .expect("exact cumulative limit succeeds");
+    assert_eq!(std::fs::read(&out_path).expect("read"), app_payload);
+}

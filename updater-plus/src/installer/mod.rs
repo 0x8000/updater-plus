@@ -8,7 +8,10 @@ use crate::config::WindowsConfig;
 
 #[cfg(feature = "native-installer")]
 mod android;
-#[cfg(feature = "native-installer")]
+#[cfg(all(
+    feature = "native-installer",
+    any(target_os = "linux", target_os = "macos", target_os = "windows", test)
+))]
 pub(crate) mod archive_guard;
 mod authenticode;
 mod codesign;

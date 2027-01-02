@@ -102,9 +102,10 @@ struct ChannelListener {
 
 impl DownloadListener for ChannelListener {
     fn on_event(&self, event: DownloadEvent) {
-        if self.channel.send(event).is_err() {
-            self.resource.cancel();
+        if self.channel.send(event).is_ok() {
+            return;
         }
+        self.resource.cancel();
     }
 }
 

@@ -29,9 +29,10 @@ impl UpdateResource {
     }
 
     pub(crate) fn cancel(&self) {
-        if !self.cancelled.swap(true, Ordering::SeqCst) {
-            self.cancel_notify.notify_waiters();
+        if self.cancelled.swap(true, Ordering::SeqCst) {
+            return;
         }
+        self.cancel_notify.notify_waiters();
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
@@ -122,9 +123,10 @@ impl InstallGuard {
 
 impl Drop for InstallGuard {
     fn drop(&mut self) {
-        if !self.committed {
-            self.resource.installing.store(false, Ordering::Release);
+        if self.committed {
+            return;
         }
+        self.resource.installing.store(false, Ordering::Release);
     }
 }
 

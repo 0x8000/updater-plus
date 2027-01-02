@@ -134,6 +134,7 @@ impl TargetResolver {
 
     /// Finds the outermost `<App>.app` bundle root when `executable_path` resides inside
     /// `<App>.app/Contents/...` (including nested helper executables and nested helper `.app`s).
+    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn resolve_macos_app_bundle(executable_path: &Path) -> Option<PathBuf> {
         let mut outermost_app: Option<PathBuf> = None;
         let mut prev_ancestor: Option<&Path> = None;
